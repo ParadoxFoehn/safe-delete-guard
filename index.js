@@ -65,6 +65,28 @@ const FLAT = [
   { re: /\bgit\s+clean\s+-[a-z]*f/i, label: 'git clean -f' }
 ];
 
+// 改名 / 移动：一律不许（2026-11-02 用户定：可以删除，但不能改名或移动）
+const MOVE = [
+  { re: /\bmove-item\b/i, label: 'Move-Item（移动/改名）' },
+  { re: /\brename-item\b/i, label: 'Rename-Item（改名）' },
+  { re: /\bmv\s+-|\bmv\s+\S+\s+\S+/i, label: 'mv（移动/改名）' },
+  { re: /\brobocopy\b[^\n]*?\/(?:mov|move)\b/i, label: 'robocopy /MOV' }
+];
+
+// 写文件类工具：2026-11-02 起要管"临时件落在哪"
+const FS_WRITE_TOOLS = new Set(['write', 'edit', 'fs_write', 'fs_edit', 'apply_patch']);
+
+// 看起来像临时件的名字
+const TEMP_LIKE = /^_|\.(log|tmp|bak|old|orig|swp)$|\.bak-/i;
+
+// 允许放临时件的落点：会话临时目录、dsh-tools 下的 _ 开头脚本
+function isTempDropzone(p) {
+  const norm = String(p).replace(/\//g, '\\').toLowerCase();
+  if (/\\会话\\[^\\]+\\临时\\/.test(norm)) return true;
+  if (/\\dsh-tools\\[^\\]+$/.test(norm)) return true;
+  return false;
+}
+
 // 命令包装：外面套一层 cmd，里面是什么看不见
 const CMD_C = /\bcmd(\.exe)?\s+\/c\b/i;
 
@@ -81,6 +103,18 @@ const TOOL_WRAPPERS = new Set([
 ]);
 
 const DEFAULT_REVERSIBLE = 'py.cmd dsh-tools\\safe-delete.py';
+
+// 包在 py.cmd / python 里跑的脚本：外层是可信工具，里面可能是任意代码。
+// 2026-12-09 事故复盘：rm_stray.py 用 glob+os.remove 删了 35 个文件——py.cmd 被白名单整段跳过，
+// 脚本内容从没被看过。现在：非工具目录的脚本要先读内容，含直接删除调用就拒。
+const WRAPPER_SCRIPT_TOOLS = new Set(['py.cmd', 'py.ps1', 'py', 'python', 'python.exe']);
+const PY_INTERPRETERS = new Set(['py', 'python', 'python.exe']);
+const SCRIPT_FILE_EXT = /\.(py|js|mjs|cjs)$/i;
+const DELETE_IN_SOURCE = [
+  { re: /\bos\.remove\s*\(|\bos\.unlink\s*\(|\bshutil\.rmtree\b|\bPath\([^)]*\)\.unlink\s*\(/i, label: 'Python 直接删文件（os.remove / os.unlink / shutil.rmtree / Path.unlink）' },
+  { re: /\b(rmSync|rmdirSync|unlinkSync)\b|\bfs\.(unlink|rm)\s*\(/i, label: 'Node fs 直接删文件（fs.unlink / fs.rm / *Sync）' },
+];
+const SAFE_HINT_IN_SOURCE = /safe-delete\.py|send2trash|--dry-run|--whatif|回收站/i;
 
 function logBlock(entry) {
   const line = JSON.stringify(entry) + '\n';
@@ -199,6 +233,66 @@ function normalizeScriptPath(p) {
   return s.toLowerCase();
 }
 
+function resolveScriptPath(tok, workdir) {
+  // 返回候选绝对路径（小写、统一斜杠）。workdir 没给时退回进程 CWD——
+  // 2026-12-09 二次修：pwsh 里用 `cd ...;` 而不是 workdir 参数时，相对路径曾解析失败被误拒。
+  const raw = String(tok).trim();
+  const rel = raw.replace(/^\.?[\\/]/, '');
+  const out = [];
+  if (/^[a-z]:[\\/]/i.test(raw) || /^\\\\/.test(raw)) {
+    out.push(normalizeScriptPath(raw));
+  } else {
+    const wd = String(workdir || '').replace(/[\\/]+$/, '');
+    if (wd) out.push(normalizeScriptPath(wd + '\\' + rel));
+    try { out.push(normalizeScriptPath(path.resolve(raw))); } catch { /* ignore */ }
+  }
+  return Array.from(new Set(out));
+}
+
+function insideAllowed(norms, extraDirs) {
+  // 2026-12-09 修：没有 workdir 时相对路径前面少一个 '\'，曾把 .\dsh-tools\backup-core.cmd 误判成外部脚本
+  const list = Array.isArray(norms) ? norms : [norms];
+  return list.some((norm) => {
+    const probe = '\\' + norm.replace(/^\\+/, '');
+    if (TOOL_SEGMENTS.some((s) => probe.includes(s))) return true;
+    return extraDirs.some((d) => probe.startsWith(d + '\\') || probe === d);
+  });
+}
+
+function wrappedScriptViolation(text, workdir, extraDirs) {
+  for (const seg of text.split(/[\n;|&]+/)) {
+    const toks = seg.trim().split(/[\s"'`]+/).filter(Boolean);
+    for (let i = 0; i < toks.length; i++) {
+      const low = toks[i].toLowerCase().replace(/^.*[\\/]/, '');
+      const prev = i > 0 ? toks[i - 1].toLowerCase().replace(/^.*[\\/]/, '') : '';
+      let script = '';
+      if (WRAPPER_SCRIPT_TOOLS.has(low)) {
+        for (let j = i + 1; j < toks.length; j++) {
+          if (SCRIPT_FILE_EXT.test(toks[j])) { script = toks[j]; break; }
+        }
+      } else if (SCRIPT_FILE_EXT.test(low) && (i === 0 || PY_INTERPRETERS.has(prev))) {
+        script = toks[i];
+      }
+      if (!script) continue;
+      const cands = resolveScriptPath(script, workdir);
+      if (insideAllowed(cands, extraDirs)) continue; // 工具目录里的脚本按旧约定信任（它们自己走 safe-delete）
+      let found = '';
+      for (const c of cands) {
+        try { if (statSync(c).isFile()) { found = c; break; } } catch { /* try next */ }
+      }
+      if (!found) continue; // 找不到就别拦：命令自己会报"文件不存在"，不制造假阳性
+      const st = statSync(found);
+      if (st.size > 2 * 1024 * 1024) return { script, reason: '脚本太大，执行前读不全' };
+      let src = '';
+      try { src = readFileSync(found, 'utf8'); } catch { src = ''; }
+      if (SAFE_HINT_IN_SOURCE.test(src)) continue;
+      const hit = DELETE_IN_SOURCE.find((p) => p.re.test(src));
+      if (hit) return { script, reason: hit.label };
+    }
+  }
+  return null;
+}
+
 function scriptViolation(text, workdir, extraDirs) {  const CALL_WORDS = new Set(['start', 'call', '-file', '-f']);
   // 只在"命令位"检查：每条命令的首 token，或 start/call/-File 后面那个。
   // 否则 Set-Content 写一个 .ps1 也会被误判成执行它。
@@ -211,14 +305,8 @@ function scriptViolation(text, workdir, extraDirs) {  const CALL_WORDS = new Set
       if (!/\.(cmd|bat|ps1)$/.test(low)) continue;
       const base = low.split(/[\\/]/).pop();
       if (TOOL_WRAPPERS.has(base)) continue;
-      let p = toks[i];
-      if (!/^[a-z]:[\\/]/i.test(p)) {
-        const wd = (workdir || '').replace(/[\\/]+$/, '');
-        p = (wd ? wd + '\\' : '') + p.replace(/^\.[\\/]/, '');
-      }
-      const norm = normalizeScriptPath(p);
-      if (TOOL_SEGMENTS.some((s) => norm.includes(s))) continue;
-      if (extraDirs.some((d) => norm.startsWith(d + '\\') || norm === d)) continue;
+      const norm = resolveScriptPath(toks[i], workdir);
+      if (insideAllowed(norm, extraDirs)) continue;
       return toks[i];
     }
   }
@@ -242,6 +330,27 @@ export function apply(ctx, config = {}) {
   const deny = makeDeny(reversible);
 
   ctx.tools.guard((exec) => {
+    // 写文件类工具：临时件只许落在会话临时目录 / dsh-tools（2026-11-02 用户定）
+    if (FS_WRITE_TOOLS.has(String(exec.name || ''))) {
+      const target = String((exec.arguments && (exec.arguments.file_path || exec.arguments.path)) || '');
+      if (target && TEMP_LIKE.test(path.basename(target)) && !isTempDropzone(target)) {
+        logBlock({
+          at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
+          rule: '临时件落点', command: target.slice(0, 2000),
+        });
+        return [
+          '【临时件落点】这个名字像一次性文件，不许写在这里：',
+          '  ' + target,
+          '',
+          '临时件只写两个地方：',
+          '  1) 会话临时目录：py.cmd dsh-tools\\session-dir.py --print 取 <会话目录>\\临时\\',
+          '  2) dsh-tools 下 _ 开头的一次性脚本',
+          '工作区根目录和 .dsh 下都不落临时件——.dsh 那块删不掉，进去就是死垃圾。',
+        ].join('\n');
+      }
+      return undefined;
+    }
+
     // 兜底：工具名里含 shell / bash / terminal / cmd 的一律按 shell 处理，
     // 避免"换了个 harness 就整机不设防"（fail-closed 优先于漏拦）
     const nameLooksShell = /(shell|bash|zsh|terminal|cmd|exec)/i.test(String(exec.name || ''));
@@ -256,7 +365,9 @@ export function apply(ctx, config = {}) {
     if (/safe-delete\.py/i.test(command)) return undefined;
     if (/-whatif\b/i.test(command)) return undefined;
 
-    const hay = command.replace(/\s+/g, ' ');
+    // 2026-12-09 修：here-string 是数据不是命令，先剥掉再查脚本/命令位，
+    // 否则测试/生成脚本里出现的 `py.cmd "…"` 会被当成真实调用误拦。
+    const hay = command.replace(HERESTRING, ' ').replace(/\s+/g, ' ');
     const workdir = typeof args.workdir === 'string' ? args.workdir : '';
 
     if (CMD_C.test(hay)) {
@@ -285,10 +396,64 @@ export function apply(ctx, config = {}) {
     }
 
     const isShell = SHELL_TOOLS.has(exec.name) || nameLooksShell;
-    const list = isShell ? RECURSIVE.concat(blockFlat ? FLAT : []) : RECURSIVE;
+    const flatInCode = config.codeFlatDeletes !== false
+      && (exec.name === 'python' || exec.name === 'node');
+    // 2026-12-09：`py.cmd -c "import os; os.remove(...)"` 绕开脚本文件检查的形态，
+    // 命令里出现 python/node 的 -c/-e 内联代码 + 删除调用，直接拒（要求写成脚本或走 safe-delete.py）。
+    if (config.blockInlineDeletes !== false
+        && /\b(py\.cmd|python(?:\.exe)?|py|node|node\.exe)\b[^\n|;&]{0,80}\s-(c|e)\s/i.test(hay)
+        && DELETE_IN_SOURCE.some((p) => p.re.test(hay))) {
+      logBlock({
+        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
+        rule: '内联代码直接删除', command: command.slice(0, 2000)
+      });
+      return deny(
+        { label: '内联代码里直接删文件（python/node -c）' },
+        command,
+        '内联删除看不见目标清单。写成脚本并走可逆工具：\n'
+          + `  ${reversible} "<路径>" --dry-run\n`
+          + `  ${reversible} "<路径>"`
+      );
+    }
+    const wrapped = config.scanWrappedScripts === false
+      ? null
+      : wrappedScriptViolation(hay, workdir, extraDirs);
+    if (wrapped) {
+      logBlock({
+        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
+        rule: '包装脚本 ' + wrapped.script, command: command.slice(0, 2000)
+      });
+      return deny(
+        { label: `py.cmd/python 跑的非工具脚本：${wrapped.script}` },
+        command,
+        [
+          '它不在工具目录里，且内容命中「' + wrapped.reason + '」。',
+          '执行前先 read 它；确认要删就走可逆工具（脚本里也调用它）：',
+          `  ${reversible} "<路径>" --dry-run`,
+          `  ${reversible} "<路径>"`,
+          '临时清理脚本只允许删自己的中间产物，不许按名字/通配批量删。',
+        ].join('\n')
+      );
+    }
+    const list = (isShell || flatInCode) ? RECURSIVE.concat(blockFlat ? FLAT : []) : RECURSIVE;
     // 只看"命令位"：把 -Body / --message / -d 这类数据载荷里的引号段落剔掉。
     // 否则一句普通回复（评论/提交信息/JSON）里出现删除命令的字面量就会被误拦。
     const cmdOnly = stripDataPayloads(command);
+    const moveHit = MOVE.find((p) => p.re.test(cmdOnly.replace(/\s+/g, ' ')));
+    if (moveHit) {
+      logBlock({
+        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
+        rule: moveHit.label, command: command.slice(0, 2000)
+      });
+      return [
+        `【改名/移动拦截】${moveHit.label} 一律不做（2026-11-02 用户定）。`,
+        `命令：${command.replace(/\s+/g, ' ').trim().slice(0, 300)}`,
+        '',
+        '可以删除，但不可以改名或移动。要清理就删（走可逆工具）：',
+        `  ${reversible} "<路径>" --dry-run`,
+        `  ${reversible} "<路径>"`,
+      ].join('\n');
+    }
     const hit = list.find((p) => p.re.test(cmdOnly.replace(/\s+/g, ' ')));
     if (!hit) return undefined;
 
@@ -479,13 +644,22 @@ function diskInfo() {
 function summarize() {
   const entries = collect();
   const bySession = new Map();
+  const byRoot = new Map();
   for (const e of entries) {
+    if (!byRoot.has(e.root)) {
+      byRoot.set(e.root, { root: e.root, drive: driveOf(e.root), files: 0, bytes: 0, count: 0 });
+    }
+    const rb = byRoot.get(e.root);
+    rb.files += e.files;
+    rb.bytes += e.bytes;
+    rb.count += 1;
     if (!bySession.has(e.session)) {
       let ctime = 0;
       try { ctime = statSync(path.join(e.root, e.session)).birthtimeMs || 0; } catch { /* skip */ }
-      bySession.set(e.session, { name: e.session, files: 0, bytes: 0, createdAt: ctime, lastAt: '', turns: new Map() });
+      bySession.set(e.session, { name: e.session, files: 0, bytes: 0, createdAt: ctime, lastAt: '', turns: new Map(), roots: new Set() });
     }
     const s = bySession.get(e.session);
+    s.roots.add(e.root);
     s.files += e.files;
     s.bytes += e.bytes;
     if (e.created && String(e.created) > String(s.lastAt || '')) s.lastAt = e.created;
@@ -508,14 +682,27 @@ function summarize() {
   }
   const sessions = [...bySession.values()].map((s) => {
     const turns = [...s.turns.values()].sort((a, b) => b.turn - a.turn);
-    return { name: s.name, files: s.files, bytes: s.bytes, createdAt: s.createdAt, lastAt: s.lastAt, turns };
+    const roots = [...s.roots];
+    return {
+      name: s.name, files: s.files, bytes: s.bytes, createdAt: s.createdAt, lastAt: s.lastAt, turns,
+      roots, drive: roots.map(driveOf).join(' / '),
+    };
   });
   sessions.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
   const latest = entries.slice().sort((a, b) => String(b.created).localeCompare(String(a.created)))[0];
   const current = latest ? sessions.find((s) => s.name === latest.session) || null : null;
   const total = sessions.reduce((acc, s) => ({ files: acc.files + s.files, bytes: acc.bytes + s.bytes }), { files: 0, bytes: 0 });
   const ret = retentionDays();
-  return { ok: true, sessions, current, total, retentionDays: ret, count: entries.length, disk: diskInfo() };
+  return { ok: true, sessions, current, total, retentionDays: ret, count: entries.length, disk: diskInfo(), byRoot: [...byRoot.values()] };
+}
+
+/** 回收站所在的盘符（C: / D: …），面板用它标出处。 */
+function driveOf(p) {
+  try {
+    return (path.parse(path.resolve(p)).root || '').replace(/[\\/]+$/, '') || '?';
+  } catch {
+    return '?';
+  }
 }
 
 /** 自底向上剪掉空目录（只删空目录，不碰文件）。 */
@@ -545,11 +732,13 @@ function pruneEmpty(root) {
   return pruned;
 }
 
-function emptyTrash() {
+function emptyTrash(onlyRoot) {
   let removed = 0;
   let freed = 0;
   const roots = new Set();
+  const want = String(onlyRoot || '').trim().toLowerCase();
   for (const e of collect()) {
+    if (want && String(e.root).toLowerCase() !== want) continue;
     try {
       freed += e.bytes;
       rmSync(e.dir, { recursive: true, force: true });
@@ -558,8 +747,8 @@ function emptyTrash() {
     } catch { /* keep going */ }
   }
   let pruned = 0;
-  for (const root of trashRoots()) pruned += pruneEmpty(root);
-  return { ok: true, removed, freed, pruned, roots: trashRoots() };
+  for (const root of roots) pruned += pruneEmpty(root);
+  return { ok: true, removed, freed, pruned, roots: [...roots] };
 }
 
 function readJsonBody(req) {
@@ -722,10 +911,20 @@ function installRoutes(ctx) {
     path: '/safe-delete/api/open',
     handler: (req, res) => {
       if (!guard(req, res, 'POST')) return;
-      const roots = trashRoots();
-      if (!roots.length) { sendJson(res, 200, { ok: false, error: 'trash not found' }); return; }
-      try { spawn('explorer.exe', [roots[0]], { detached: true, stdio: 'ignore' }).unref(); } catch { /* ignore */ }
-      sendJson(res, 200, { ok: true, path: roots[0] });
+      readJsonBody(req).then((body) => {
+        const want = String((body && body.root) || '').trim();
+        const roots = trashRoots();
+        if (!roots.length) { sendJson(res, 200, { ok: false, error: 'trash not found' }); return; }
+        const pick = want
+          ? roots.find((r) => r.toLowerCase() === want.toLowerCase())
+          : (roots.find((r) => { try { return existsSync(r); } catch { return false; } }) || roots[0]);
+        if (!pick) { sendJson(res, 200, { ok: false, error: 'root not found' }); return; }
+        try {
+          mkdirSync(pick, { recursive: true });
+          spawn('explorer.exe', [pick], { detached: true, stdio: 'ignore' }).unref();
+        } catch { /* ignore */ }
+        sendJson(res, 200, { ok: true, path: pick, drive: driveOf(pick) });
+      });
     },
   }), 'safe-delete-guard: open route');
 
@@ -734,7 +933,13 @@ function installRoutes(ctx) {
     path: '/safe-delete/api/empty',
     handler: (req, res) => {
       if (!guard(req, res, 'POST')) return;
-      try { sendJson(res, 200, emptyTrash()); } catch (e) { sendJson(res, 500, { ok: false, error: String(e) }); }
+      readJsonBody(req).then((body) => {
+        try { sendJson(res, 200, emptyTrash(body && body.root)); }
+        catch (e) { sendJson(res, 500, { ok: false, error: String(e) }); }
+      });
     },
   }), 'safe-delete-guard: empty route');
 }
+
+// 仅给离线测试用（node test/guard.test.mjs 直接 import 这三个纯函数）
+export const __test = { scriptViolation, wrappedScriptViolation, resolveScriptPath, insideAllowed };

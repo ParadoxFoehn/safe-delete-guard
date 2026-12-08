@@ -165,6 +165,14 @@ plugin_manager remove_bundle @local/safe-delete-guard
 **单点永久删除**（`blockFlatDeletes` 可关）
 `del`、`erase`、`Remove-Item`、`rm`、`unlink`、`os.remove`、`git clean -f`
 
+**改名 / 移动**（2026-11-02 用户定：可以删除，但不能改名或移动）
+`Move-Item`、`Rename-Item`、`mv`、`robocopy /MOV`——一律拒，拦下后只给"要清理就删"的替代命令。
+
+**写文件**（2026-11-02 起）
+`write` / `edit` 这类工具写文件时，文件名若像临时件（`_*`、`.log`、`.tmp`、`.bak`、`.old`、`.orig`、`.swp`），
+只允许落在 `会话\<会话名>\临时\` 或 `dsh-tools\` 下；工作区根、两处 `.dsh` 一律拒，并直接给会话临时目录的取法。
+原因：`D:\Harness工作区\.dsh` 在沙箱里删不掉也改不了名，写进去就是永久垃圾。
+
 **命令包装**
 `cmd /c`、`cmd.exe /c` 一律拒——外面套一层，里面是什么看不见。
 
@@ -178,6 +186,16 @@ plugin_manager remove_bundle @local/safe-delete-guard
 
 - 命令里出现 `safe-delete.py`（可逆通道本身）
 - 命令带 `-WhatIf`（PowerShell 只看不删）
+
+## 回收站与还原（2026-11-02）
+
+- **两个回收站，按盘走**：目标在哪个盘，就进哪个盘的 `<盘符>:\.dsh-trash`（C 盘文件进 `C:\.dsh-trash`，D 盘进 `D:\.dsh-trash`）。
+  隔离区必须与目标同卷，跨盘搬运不做——rename 才是原子的。
+- **面板能分辨**：会话行前面标出所在盘；「前往回收站」点开给 C / D 两个选项；「清空回收站」点开给 全部 / C 盘 / D 盘。
+- **回收站只有人能动**：`safe-delete.py` 对落在任何回收站根里的目标一律拒绝（`in_trash`）；清空只能由用户在面板里点。
+  agent 既不能删回收站里的文件，也不能把它挪走。
+- **离线还原（不依赖客户端）**：`py.cmd dsh-tools\restore-trash.py --list`，再 `--restore <id>` 或 `--restore-all --yes`。
+  直接读磁盘上的 `manifest.json`，不需要 DSH、不需要 Node；原位置已有同名文件时不覆盖，记为冲突。
 
 ## 审计
 

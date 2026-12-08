@@ -1,5 +1,36 @@
 # CHANGELOG
 
+## 1.2.7 - 2026-12-09
+
+### 修复（2026-12-09 误删 35 个 md 事故复盘）
+
+- **`py.cmd` / `python` 包住的脚本不再整段免检**：原来 `TOOL_WRAPPERS` 里见到 `py.cmd` 就当"可信工具"跳过，
+  脚本内容从没被看过。事故脚本 `rm_stray.py` 用 `glob + os.remove` 删掉了 `文档\` 下 35 个文件、绕过回收站。
+  现在（`wrappedScriptViolation`）：被包住的 `.py/.js/.mjs` 若**不在工具目录**，执行前读内容；
+  命中 `os.remove / os.unlink / shutil.rmtree / Path.unlink / fs.rm(Sync) / fs.unlink` 且
+  没有 `safe-delete.py / send2trash / --dry-run / --whatif / 回收站` 字样 → 拒绝并给可逆替代命令。
+  工具目录内的脚本仍按原约定信任（它们自己就该走 safe-delete）。
+- **相对路径误杀**：没有 workdir 时 `.\\dsh-tools\\backup-core.cmd` 拼出来的路径缺前导 `\`，
+  被误判成"非工具目录的脚本"。新增 `insideAllowed()` 统一判断（`probe = '\\' + norm`）。
+- **`python` / `node` 工具也检查单点删除**（`codeFlatDeletes`，默认 true）：
+  之前只有 shell 工具查 `FLAT`（del/rm/os.remove），代码类工具只查递归删除，等于漏一半。
+- **内联代码删除**（`blockInlineDeletes`，默认 true）：`py.cmd -c "import os; os.remove(...)"` 这种
+  不落脚本文件、直接执行的删除，命令里出现解释器 `-c/-e` 且带 `DELETE_IN_SOURCE` 模式即拒。
+- **here-string 假阳性**：`@'...'@` / `@"..."@` 里的文本是数据不是命令，先剥离再查，
+  `Write-Output @'... py.cmd xxx.py ...'@` 不再被误拦。
+
+### 配置新增
+
+- `scanWrappedScripts`（默认 true）：关掉则退回旧行为（只查 `.cmd/.bat/.ps1`）。
+- `codeFlatDeletes`（默认 true）：`python`/`node` 工具是否也查单点删除。
+- `blockInlineDeletes`（默认 true）：是否拦「内联代码里直接删文件」（`python -c` / `node -e`）。
+
+### 实测
+
+- 单测 `test_guard.mjs`：12/12 通过；E2E `test_guard_e2e.mjs`：6/6 通过
+  （日志脚本放行、事故形态拒绝、工具目录放行、here-string 数据放行、`py.cmd -c` 删除拒绝、`-c print` 放行）。
+- 已知边界没变：只读命令行字符串 + 被包脚本内容；动态生成、网络下载后执行的代码仍看不见。
+
 ## 1.2.6 - 2026-11-07
 
 ### 变更

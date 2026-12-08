@@ -98,6 +98,7 @@ window.__ModuleLoader__.load({
       const [sel, setSel] = React.useState('')
       const [busy, setBusy] = React.useState(false)
       const [confirmEmpty, setConfirmEmpty] = React.useState(false)
+      const [menu, setMenu] = React.useState('')
       const [err, setErr] = React.useState('')
       const [toast, setToast] = React.useState('')
       const [pending, setPending] = React.useState(null)
@@ -208,9 +209,39 @@ window.__ModuleLoader__.load({
           .finally(() => setBusy(false))
       }
 
-      function openDir() {
-        fetch(API + '/open', { method: 'POST' })
+      function openDir(root) {
+        setMenu('')
+        fetch(API + '/open', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ root: root || '' }),
+        })
+          .then((r) => r.text())
+          .then((txt) => {
+            try {
+              const j = JSON.parse(txt || '{}')
+              if (j && j.ok) flash('已打开 ' + (j.drive || '') + ' 回收站')
+            } catch { /* ignore */ }
+          })
           .catch((e) => setErr(String(e && e.message ? e.message : e)))
+      }
+
+      function emptyScope(root) {
+        setMenu('')
+        setBusy(true)
+        fetch(API + '/empty', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ root: root || '' }),
+        })
+          .then((r) => r.text())
+          .then((txt) => {
+            const j = JSON.parse(txt || '{}')
+            if (j && j.ok) flash((root ? (String(root).slice(0, 2) + ' 盘') : '全部') + ' 已清理 ' + (j.removed || 0) + ' 项')
+            else flash('清理失败：' + ((j && j.error) || '未知错误'))
+          })
+          .catch((e) => flash('清理失败：' + (e && e.message ? e.message : e)))
+          .finally(() => { setBusy(false); load() })
       }
 
       function doDelete(session, turn) {
@@ -292,6 +323,12 @@ window.__ModuleLoader__.load({
       const current = sessions.find((s) => s.name === sel) || null
       const total = data && data.total
       const retention = (data && data.retentionDays) || 7
+      const rootList = (() => {
+        const fromData = (data && data.byRoot) || []
+        if (fromData.length) return fromData
+        const eff = (cfg && cfg.effectiveRoots) || []
+        return eff.map((r) => ({ root: r, drive: String(r).slice(0, 2), files: 0, bytes: 0, count: 0 }))
+      })()
 
       const capStyle = { fontSize: 11, color: pal.sub, padding: '2px 8px 8px', letterSpacing: '.04em' }
       const nameStyle = { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 13, color: pal.text }
@@ -309,6 +346,11 @@ window.__ModuleLoader__.load({
         cursor: 'pointer', whiteSpace: 'nowrap', border: '1px solid ' + pal.line,
         background: 'transparent', color: pal.text,
       }
+      const menuItemStyle = {
+        display: 'block', width: '100%', boxSizing: 'border-box', textAlign: 'left',
+        font: 'inherit', fontSize: 12.5, padding: '9px 12px', border: 0,
+        background: 'transparent', color: pal.text, cursor: 'pointer',
+      }
       const fieldStyle = {
         width: '100%', boxSizing: 'border-box', fontSize: 12.5, padding: '7px 9px',
         borderRadius: 8, border: '1px solid ' + pal.line, background: 'transparent', color: pal.text,
@@ -325,7 +367,7 @@ window.__ModuleLoader__.load({
           },
             h('div', { style: { flex: 1, minWidth: 0 } },
               h('div', { style: nameStyle }, s.name),
-              h('div', { style: metaStyle }, s.files + ' 个文件 · ' + s.turns.length + ' 轮' + (s.lastAt ? ' · ' + fmtTime(s.lastAt) : '')),
+              h('div', { style: metaStyle }, (s.drive ? s.drive + ' 盘 · ' : '') + s.files + ' 个文件 · ' + s.turns.length + ' 轮' + (s.lastAt ? ' · ' + fmtTime(s.lastAt) : '')),
               h('div', { style: keepStyle }, daysLeft(s.createdAt, retention))),
             h('div', { style: sizeStyle }, fmtSize(s.bytes)),
             h('button', {
@@ -467,7 +509,7 @@ window.__ModuleLoader__.load({
                   },
                   onClick: () => { setView('settings'); loadCfg() },
                 }, '⚙'),
-                h('button', { className: 'sdg-btn', style: btnStyle, onClick: openDir }, '前往回收站'),
+                h('button', { className: 'sdg-btn', style: btnStyle, onClick: () => setMenu(menu === 'open' ? '' : 'open') }, '前往回收站'),
                 h('button', {
                   className: 'sdg-btn',
                   style: {
@@ -476,8 +518,32 @@ window.__ModuleLoader__.load({
                     background: confirmEmpty ? pal.danger : 'transparent',
                     color: confirmEmpty ? '#fff' : pal.danger,
                   },
-                  onClick: emptyAll, disabled: busy,
-                }, busy ? '清理中…' : (confirmEmpty ? '再点一次确认' : '清空回收站'))),
+                  onClick: () => { setConfirmEmpty(false); setMenu(menu === 'empty' ? '' : 'empty') }, disabled: busy,
+                }, busy ? '清理中…' : '清空回收站')),
+          menu
+            ? h('div', {
+                'data-sdg-nodrag': '1',
+                style: {
+                  position: 'absolute', left: 12, right: 12, bottom: 54, zIndex: 20,
+                  background: pal.bg, border: '1px solid ' + pal.line, borderRadius: 10,
+                  boxShadow: '0 12px 30px rgba(0,0,0,.25)', overflow: 'hidden',
+                },
+              },
+                h('div', { style: { fontSize: 11, color: pal.sub, padding: '8px 12px 4px' } },
+                  menu === 'open' ? '打开哪个回收站' : '清理哪一部分'),
+                menu === 'empty'
+                  ? h('button', { style: menuItemStyle, onClick: () => emptyScope('') }, '全部（不可恢复）')
+                  : null,
+                rootList.map((r) => h('button', {
+                  key: 'm:' + r.root,
+                  style: menuItemStyle,
+                  onClick: () => (menu === 'open' ? openDir(r.root) : emptyScope(r.root)),
+                }, (r.drive || String(r.root).slice(0, 2)) + ' 盘　' + (r.files ? (r.files + ' 个 · ' + fmtSize(r.bytes)) : '空'))),
+                h('button', {
+                  style: { ...menuItemStyle, color: pal.sub, borderTop: '1px solid ' + pal.line },
+                  onClick: () => setMenu(''),
+                }, '取消'))
+            : null,
           toast
             ? h('div', {
                 style: {
@@ -487,8 +553,7 @@ window.__ModuleLoader__.load({
                   borderRadius: 999, padding: '3px 10px',
                 },
               }, toast)
-            : null,
-          err ? h('div', { style: { marginTop: 6, fontSize: 11, color: pal.danger, wordBreak: 'break-all' } }, err) : null),
+            : null,err ? h('div', { style: { marginTop: 6, fontSize: 11, color: pal.danger, wordBreak: 'break-all' } }, err) : null),
 
         modal,
 
