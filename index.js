@@ -233,8 +233,21 @@ function normalizeScriptPath(p) {
   return s.toLowerCase();
 }
 
-function resolveScriptPath(tok, workdir) {
-  // 返回候选绝对路径（小写、统一斜杠）。workdir 没给时退回进程 CWD——
+function cdBases(text) {
+  // 2026-12-09 三次修：pwsh 里常用 `cd '<目录>'; py.cmd '相对脚本'`，没有 workdir 参数时
+  // 只靠 path.resolve 会落到客户端进程 CWD，找不到脚本 → 静默放行。这里把 cd 目标也当解析基准。
+  const out = [];
+  const re = /(?:^|[;&|]\s*)(?:cd|pushd|set-location)\s+(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    const p = String(m[1] || m[2] || m[3] || '').trim();
+    if (p && !/^(con|prn|aux|nul)$/i.test(p)) out.push(p);
+  }
+  return out;
+}
+
+function resolveScriptPath(tok, workdir, bases) {
+  // 返回候选绝对路径（小写、统一斜杠）。workdir 没给时依次尝试 cd 基准与进程 CWD——
   // 2026-12-09 二次修：pwsh 里用 `cd ...;` 而不是 workdir 参数时，相对路径曾解析失败被误拒。
   const raw = String(tok).trim();
   const rel = raw.replace(/^\.?[\\/]/, '');
@@ -244,6 +257,12 @@ function resolveScriptPath(tok, workdir) {
   } else {
     const wd = String(workdir || '').replace(/[\\/]+$/, '');
     if (wd) out.push(normalizeScriptPath(wd + '\\' + rel));
+    for (const b of Array.isArray(bases) ? bases : []) {
+      const base = String(b || '').replace(/[\\/]+$/, '');
+      if (!base) continue;
+      if (/^[a-z]:[\\/]/i.test(base) || /^\\\\/.test(base)) out.push(normalizeScriptPath(base + '\\' + rel));
+      try { out.push(normalizeScriptPath(path.resolve(base, rel))); } catch { /* ignore */ }
+    }
     try { out.push(normalizeScriptPath(path.resolve(raw))); } catch { /* ignore */ }
   }
   return Array.from(new Set(out));
@@ -260,6 +279,7 @@ function insideAllowed(norms, extraDirs) {
 }
 
 function wrappedScriptViolation(text, workdir, extraDirs) {
+  const bases = cdBases(text);
   for (const seg of text.split(/[\n;|&]+/)) {
     const toks = seg.trim().split(/[\s"'`]+/).filter(Boolean);
     for (let i = 0; i < toks.length; i++) {
@@ -274,7 +294,7 @@ function wrappedScriptViolation(text, workdir, extraDirs) {
         script = toks[i];
       }
       if (!script) continue;
-      const cands = resolveScriptPath(script, workdir);
+      const cands = resolveScriptPath(script, workdir, bases);
       if (insideAllowed(cands, extraDirs)) continue; // 工具目录里的脚本按旧约定信任（它们自己走 safe-delete）
       let found = '';
       for (const c of cands) {
@@ -296,6 +316,7 @@ function wrappedScriptViolation(text, workdir, extraDirs) {
 function scriptViolation(text, workdir, extraDirs) {  const CALL_WORDS = new Set(['start', 'call', '-file', '-f']);
   // 只在"命令位"检查：每条命令的首 token，或 start/call/-File 后面那个。
   // 否则 Set-Content 写一个 .ps1 也会被误判成执行它。
+  const bases = cdBases(text);
   for (const seg of text.split(/[\n;|&]+/)) {
     const toks = seg.trim().split(/[\s"'`]+/).filter(Boolean);
     for (let i = 0; i < toks.length; i++) {
@@ -305,7 +326,7 @@ function scriptViolation(text, workdir, extraDirs) {  const CALL_WORDS = new Set
       if (!/\.(cmd|bat|ps1)$/.test(low)) continue;
       const base = low.split(/[\\/]/).pop();
       if (TOOL_WRAPPERS.has(base)) continue;
-      const norm = resolveScriptPath(toks[i], workdir);
+      const norm = resolveScriptPath(toks[i], workdir, bases);
       if (insideAllowed(norm, extraDirs)) continue;
       return toks[i];
     }
