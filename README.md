@@ -145,8 +145,9 @@ plugin_manager remove_bundle @local/safe-delete-guard
       name: '@local/safe-delete-guard'
       config:
         reversibleCommand: 'py.cmd dsh-tools\safe-delete.py'   # 拒绝消息里推荐的可逆命令
-        allowScriptDirs:                                        # 额外允许运行脚本的目录（绝对路径）
+        allowScriptDirs:                                        # 额外允许放/跑脚本的目录（绝对路径）
           - 'D:\work\scripts'
+        workspaceRoot: 'D:\Harness工作区'                        # 脚本落点检查的基准工作区
         blockFlatDeletes: true                                  # false = 只拦递归/整盘，单点删除放行
 ```
 
@@ -154,7 +155,15 @@ plugin_manager remove_bundle @local/safe-delete-guard
 | --- | --- | --- |
 | `reversibleCommand` | `py.cmd dsh-tools\safe-delete.py` | 拒绝消息里的替代命令前缀；换成你自己的可逆删除工具 |
 | `allowScriptDirs` | `[]` | 额外允许"直接运行"的脚本目录（绝对路径） |
+| `workspaceRoot` | `D:\Harness工作区` | 脚本落点检查的基准：允许 `dsh-tools\` / `dsh-plugins\` / `.dsh\skills\` 在它下面 |
 | `blockFlatDeletes` | `true` | 是否也拦单点删除（`del`、`Remove-Item`、`rm`） |
+
+### 脚本落点检查（1.2.9）
+
+写文件工具（`write` / `edit` / `apply_patch`）写脚本类文件（`.py/.ps1/.cmd/.bat/.sh/.js/.mjs/.cjs/.vbs/.rb/.pl`）时，
+只允许落在：**会话临时目录**（`会话\<会话>\临时\`）、`dsh-tools\`、`dsh-plugins\`、技能脚本目录，
+或 `allowScriptDirs` 列出的目录。写在 `C:\` 临时目录、桌面、工作区根、`文档\` 等位置会被拒。
+理由：脚本散落是 2026-12-09 误删事故的土壤——固定落点 + 删除拦截才收得住。
 
 ## 拦截清单
 

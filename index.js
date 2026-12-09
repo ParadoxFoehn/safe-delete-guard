@@ -76,6 +76,22 @@ const MOVE = [
 // 写文件类工具：2026-11-02 起要管"临时件落在哪"
 const FS_WRITE_TOOLS = new Set(['write', 'edit', 'fs_write', 'fs_edit', 'apply_patch']);
 
+// 脚本类扩展名：2026-12-09 用户定「脚本固定放工作区、会话对应目录下」，
+// 写脚本不许丢在工作区根/文档/C盘临时目录/桌面上（散落的脚本正是误删事故的土壤）。
+const SCRIPT_EXT = /\.(py|ps1|cmd|bat|sh|js|mjs|cjs|vbs|rb|pl)$/i;
+
+// 允许放脚本的落点：会话临时目录、dsh-tools、dsh-plugins 项目、技能脚本目录，
+// 以及配置里的 allowScriptDirs（绝对路径）。
+function isScriptDropzone(p, extraDirs, workspaceRoot) {
+  const norm = String(p).replace(/\//g, '\\').toLowerCase();
+  const ws = String(workspaceRoot || 'D:\\Harness工作区').replace(/[\\/]+$/, '').toLowerCase() + '\\';
+  if (/\\会话\\[^\\]+\\临时\\/.test(norm)) return true;
+  if (norm.startsWith(ws + 'dsh-tools\\')) return true;
+  if (norm.startsWith(ws + 'dsh-plugins\\')) return true;
+  if (norm.startsWith('.dsh\\skills\\') || norm.includes(ws + '.dsh\\skills\\')) return true;
+  return (Array.isArray(extraDirs) ? extraDirs : []).some((d) => norm.startsWith(String(d) + '\\'));
+}
+
 // 看起来像临时件的名字
 const TEMP_LIKE = /^_|\.(log|tmp|bak|old|orig|swp)$|\.bak-/i;
 
@@ -348,6 +364,9 @@ export function apply(ctx, config = {}) {
         .map((d) => d.trim().toLowerCase().replace(/[\\/]+$/, ''))
     : [];
   const blockFlat = config.blockFlatDeletes !== false;
+  const workspaceRoot = typeof config.workspaceRoot === 'string' && config.workspaceRoot.trim()
+    ? config.workspaceRoot.trim()
+    : 'D:\\Harness工作区';
   const deny = makeDeny(reversible);
 
   ctx.tools.guard((exec) => {
@@ -367,6 +386,21 @@ export function apply(ctx, config = {}) {
           '  1) 会话临时目录：py.cmd dsh-tools\\session-dir.py --print 取 <会话目录>\\临时\\',
           '  2) dsh-tools 下 _ 开头的一次性脚本',
           '工作区根目录和 .dsh 下都不落临时件——.dsh 那块删不掉，进去就是死垃圾。',
+        ].join('\n');
+      }
+      if (target && SCRIPT_EXT.test(target) && !isScriptDropzone(target, extraDirs, workspaceRoot)) {
+        logBlock({
+          at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
+          rule: '脚本落点', command: target.slice(0, 2000),
+        });
+        return [
+          '【脚本落点】脚本不许丢在这里：',
+          '  ' + target,
+          '',
+          '脚本固定放两个地方（2026-12-09 用户定）：',
+          '  1) 会话目录下：<会话目录>\\临时\\（一次性脚本）',
+          '  2) dsh-tools\\（长期工具，写完过 check-script.py）',
+          '工作区根、文档\\、C 盘临时目录、其它盘都不放——散落的脚本正是误删事故的土壤。',
         ].join('\n');
       }
       return undefined;
