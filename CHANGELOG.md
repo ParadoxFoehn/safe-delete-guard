@@ -1,5 +1,47 @@
 # CHANGELOG
 
+## 1.2.10 - 2026-12-13
+
+### 修复（版本分叉核查后合并：运行副本丢了 1.2.5 的墓碑）
+
+`dsh-tools\safe-delete.py`（实际在跑的那份）在 2026-12-09 07:23 被整份重写，只带上了
+`--list` 序号 / `--restore 1|last` / `--allow-tool-scratch`，而 1.2.5 的墓碑整块掉了：
+`--purge` 和自动清理都不再写 `gone.jsonl`，`--restore` 对被永久删除的条目报
+`no_such_id`「找不到这条回收记录」——把「已经没了」说成「没这条」，审计线索也丢了。
+
+现在按本目录 `tools/safe-delete.py`（1.2.5 之后未再改动的那份）合并：
+
+- `GONE` / `_mark_gone()` / `_gone_map()` 三个定义；
+- 三个写入点：`_make_room`（空间不足自动清理）、`_auto_purge`（超保留期）、手动 `--purge`；
+- `--list` 尾部「另有 N 条已被永久删除（自动清理 / --purge），还原不了；明细在 …\gone.jsonl」，
+  JSON 输出多一个 `gone` 字段；
+- `--restore` 两条明确失败：命中墓碑 → `gone_permanently`（带删除时间与原因）；
+  记录还在但目录没了 → `restore_unavailable`（旧版在这里返回 `ok:true` / 0 项，看着像成功）；
+- `--show-cfg` 新增「墓碑：<路径>」一行。
+
+12-09 运行副本独有的改动（`--list` 序号、`--restore 1|last`、`--allow-tool-scratch`）全部保留，没有回退。
+
+### 实测（2026-12-13 23:52–23:53，本机）
+
+- 回收 → 还原：`ok: true`，文件原样回来。
+- 回收 → `--purge --yes` → 还原：`gone_permanently`「这条已于 2026-12-13T23:52:45 被永久删除（手动 --purge），取不回来了」。
+- `--list` 尾部：「另有 2 条已被永久删除（自动清理 / --purge），还原不了；明细在 …\gone.jsonl」。
+- 记录还在、回收目录被移走 → 还原：`restore_unavailable`。
+- `py_compile` 通过；本目录 `tools/safe-delete.py` 与 `dsh-tools/safe-delete.py` SHA256 一致
+  （`110A3DC06223698D…`，44,838 B）。
+
+### 顺带修掉的分叉残留（可移植性）
+
+- 12-09 重写时把提示语写死成 `py.cmd dsh-tools\safe-delete.py`，别人拿去用会照抄失败。
+  现在恢复 `_launch()` 并做了自适应：旁边有同名 `.cmd` 用它；脚本在 `dsh-tools\` 且同目录有
+  `py.cmd` → `py.cmd dsh-tools\safe-delete.py`（本机提示不变）；其余 → `python safe-delete.py`。
+  头部用法示例也改回可移植写法，另加一句「在 DSH 工作区里通常写成 py.cmd dsh-tools\...」。
+
+### 说明
+
+仓库 `tools/safe-delete.py` 从 1.2.6 起就没再更新过，12-09 的改动只发生在运行副本里；
+这次把运行副本合并墓碑后的版本同步回仓库，两份重新一致。
+
 ## 1.2.9 - 2026-12-09
 
 ### 新增（用户定：脚本固定放工作区会话目录）

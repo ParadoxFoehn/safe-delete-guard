@@ -12,18 +12,22 @@ safe-delete.py -- 可逆删除。默认把目标"回收"进同盘私有隔离区
       3) 每次删除留 manifest + 审计索引；--restore 还原，--purge 才真删（要 --yes）
 
 用法
-    safe-delete.py <路径> [<路径>...]                            # 回收（默认）
+    safe-delete.py <路径> [<路径>...]           # 回收（默认）
     safe-delete.py <路径> --dry-run             # 只看会删什么
     safe-delete.py <路径> --to bin              # 走系统回收站
-    safe-delete.py --list                       # 看隔离区里有什么
-    safe-delete.py --restore <id>               # 还原
+    safe-delete.py --list                       # 看隔离区里有什么（带序号）
+    safe-delete.py --restore 1                  # 按序号还原（--list 的编号）
+    safe-delete.py --restore last               # 还原最近一次
+    safe-delete.py --restore <id>               # 按完整 id 还原
     safe-delete.py --purge <id> --yes            # 永久删除（不可逆）
     safe-delete.py --purge-older-than 7 --yes
     safe-delete.py --show-cfg                   # 看保护清单与白名单
     ... --json                                                     # 机器可读（一次一条 JSON）
     ... --allow-outside                                            # 明确允许删白名单之外的路径
+    ... --allow-tool-scratch                                       # 仅放行 dsh-tools\\ 下 _ 开头的一次性脚本（单个文件）
 
-    （在 DSH 工作区里通常写成 py.cmd dsh-tools\\safe-delete.py）
+    （在 DSH 工作区里通常写成 py.cmd dsh-tools\\safe-delete.py；提示里的命令由 _launch() 自适应，
+      不写死作者本机路径——别人照着复制不会必然失败）
 
 为什么默认不是系统回收站
     系统回收站有配额的。超出配额的删除会被 Windows **静默变成永久删除**，不提示、不进回收站。
@@ -60,19 +64,6 @@ EXTRA_ROOTS = [p.strip() for p in (os.environ.get("SAFE_DELETE_ALLOW") or "").sp
 CONFIG_PATH = os.path.join(os.environ.get("LOCALAPPDATA") or TEMP, "dsh-safe-delete", "config.json")
 
 
-def _launch():
-    """调用者实际用的启动方式：python 直跑 → safe-delete.py；.cmd 包装 → safe-delete.cmd。
-
-    提示里不能写死作者自己的 py.cmd dsh-tools\\...（别人照着复制必然失败）。
-    """
-    base = os.path.basename(sys.argv[0] or "") or "safe-delete.py"
-    if base.lower().endswith(".py"):
-        cmd = os.path.splitext(base)[0] + ".cmd"
-        if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0] or ".")), cmd)):
-            return cmd
-    return base
-
-
 def _load_config():
     try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
@@ -95,9 +86,12 @@ except (TypeError, ValueError):
 DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(
     os.environ.get("USERPROFILE", r"C:\Users\Default"), ".dsh")
 DSH_ROOT = os.environ.get("DSH_ROOT") or r"D:\Software\DeepSeekHarness"
+# C 盘 DSH 主目录默认受保护；显式要求时才放开一个口子（--allow-dsh 或环境变量）
+ALLOW_DSH = (os.environ.get("SAFE_DELETE_ALLOW_DSH") or "").strip().lower() not in ("", "0", "false")
 STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or TEMP, "dsh-safe-delete")
 INDEX = os.path.join(STATE_DIR, "index.jsonl")
-GONE = os.path.join(STATE_DIR, "gone.jsonl")   # 墓碑：被永久删除的条目（2026-11-04 加）
+# 墓碑：被永久删除的条目（2026-11-04 v1.2.5 加；12-09 重写本文件时丢了，12-13 合并回来）
+GONE = os.path.join(STATE_DIR, "gone.jsonl")
 
 WARN_FILES = 500
 WARN_BYTES = 1024 ** 3
@@ -168,18 +162,19 @@ def _protected():
         r"C:\$Recycle.Bin",
         r"C:\PerfLogs",
         DSH_ROOT,
-        # 2026-11-07 用户定：`.dsh`（DSH_HOME）整体不再受保护——
-        # 移动/改名已有单独的插件闸（index.js 拦 Move-Item），本工具删除又会
-        # 同盘改名进隔离区、可 --restore 还原，两道保险都在。
-        # 只保留两处硬保护：规则（rules）与客户端存储（storages）。
-        os.path.join(DSH_HOME, "rules"),
-        os.path.join(DSH_HOME, "storages"),
         os.path.join(WORKSPACE, "dsh-tools"),
         os.path.join(WORKSPACE, "文档"),
         os.path.join(WORKSPACE, "Memory"),
         os.path.join(WORKSPACE, "知识库"),
         WORKSPACE_TRASH,
     ]
+    if DSH_HOME:
+        # 2026-11-07 用户定：`.dsh` 整体不再受保护——
+        # 移动/改名另有插件闸（safe-delete-guard 拦 Move/Rename），
+        # 本工具删除又是同盘改名进隔离区、可 --restore 还原，两道保险都在。
+        # 只保留两处硬保护：规则（rules）与客户端存储（storages）。
+        under.append(os.path.join(DSH_HOME, "rules"))
+        under.append(os.path.join(DSH_HOME, "storages"))
     ancestor = list(under) + [
         WORKSPACE,
         os.path.join(WORKSPACE, "会话"),
@@ -212,8 +207,11 @@ def _protected():
 
 
 def _allow_roots(extra=None):
-    """允许删除的根：临时目录 + 工作区（默认 = 调用时的当前目录）+ 环境/参数的额外目录。"""
-    roots = [TEMP, WORKSPACE] + EXTRA_ROOTS + list(extra or [])
+    """允许删除的根：临时目录 + 工作区 + `.dsh`（2026-11-07 起）+ 环境/参数的额外目录。
+
+    `.dsh` 加进来是因为用户定了：它不再整棵受保护（rules/ 与 storages/ 仍单独保护）。
+    """
+    roots = [TEMP, WORKSPACE, DSH_HOME] + EXTRA_ROOTS + list(extra or [])
     return [os.path.abspath(r) for r in roots if r]
 
 
@@ -381,11 +379,23 @@ def _check(path, args):
     if len(_nc(ap)) <= 3:
         raise Refuse("drive_root", "拒绝删除盘符根目录：%s" % ap, "盘根一律不动。")
     under, ancestor = _protected()
+    # 2026-10-30：工具目录整体受保护，导致"自己写的一次性补丁脚本"也清不掉。
+    # 开一个窄口子：仅 --allow-tool-scratch + 直接位于 dsh-tools 下 + 普通文件 + 名字以 _ 开头。
+    # 目录、子目录里的文件、工具正本（不看名字）都不受影响。
+    tool_dir = os.path.join(WORKSPACE, "dsh-tools")
+    scratch_ok = (
+        getattr(args, "allow_tool_scratch", False)
+        and os.path.isfile(ap)
+        and os.path.basename(ap).startswith("_")
+        and _nc(os.path.dirname(ap)) == _nc(tool_dir)
+    )
     if not _under(ap, TEMP):
         for p in under:
             if _under(ap, p):
+                if scratch_ok and _nc(p) == _nc(tool_dir):
+                    continue
                 raise Refuse("protected", "拒绝删除受保护目录：%s" % p,
-                             "系统目录 / 工具目录 / 规则与客户端存储一律不可删；要清理请指明它下面的具体子项。")
+                             "系统目录 / 工具目录 / 规则目录一律不可删；要清理请指明它下面的具体子项。")
     for p in ancestor:
         if _nc(p) == _nc(ap):
             raise Refuse("protected_self", "这是受保护的根目录本身，不能删：%s" % p,
@@ -463,8 +473,67 @@ def _now_id():
     return time.strftime("%Y%m%d-%H%M%S") + "-" + ("%04x" % (os.getpid() & 0xFFFF))
 
 
+def _launch():
+    """提示里给出「照抄就能跑」的命令，但不写死作者本机的路径。
+
+    1) 脚本旁边有同名 .cmd 包装 → 用它（如 safe-delete.cmd）
+    2) 脚本落在 dsh-tools\\ 且同目录有 py.cmd（本机包装）→ py.cmd dsh-tools\\safe-delete.py
+    3) 其余（别人的机器 / 直接 python 跑）→ python safe-delete.py
+
+    写死 py.cmd dsh-tools\\... 的后果：别人照抄必然失败（本机裸 python 也不存在，所以本机要选 2）。
+    """
+    argv0 = sys.argv[0] or "safe-delete.py"
+    d = os.path.dirname(os.path.abspath(argv0))
+    base = os.path.basename(argv0)
+    if base.lower().endswith(".py"):
+        if os.path.isfile(os.path.join(d, os.path.splitext(base)[0] + ".cmd")):
+            return os.path.splitext(base)[0] + ".cmd"
+        if os.path.basename(d).lower() == "dsh-tools" and os.path.isfile(os.path.join(d, "py.cmd")):
+            return "py.cmd dsh-tools" + "\\" + base
+        return "python " + base
+    return base
+
+
 def _iso(path, kind, files, size):
     return {"orig": path, "kind": kind, "files": files, "bytes": size}
+
+
+def _mark_gone(rec_id, reason):
+    """给被永久删除的条目立墓碑。
+
+    2026-11-04 加：B 站评论「清之前该标一句已永久删除，不然还以为能捡回来」——
+    核代码后发现更糟：还原一条已被清掉的记录会**静默返回 ok:true / 0 项**，
+    看起来像成功。现在永久删除时留一条墓碑，还原时能明确说"没了、什么时候没的"。
+    2026-12-09 重写本文件时这个功能整块丢失，12-13 从仓库版合并回来。
+    """
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(GONE, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": rec_id,
+                                "gone_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                                "reason": reason},
+                               ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _gone_map():
+    """id → {gone_at, reason}（后写的覆盖先写的）。"""
+    out = {}
+    try:
+        with open(GONE, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                    out[r.get("id")] = r
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return out
 
 
 def _do_trash(items, args):
@@ -594,45 +663,6 @@ def _append_index(manifest):
         # manifest.json 已经落在回收目录里，_read_index 会扫盘补上。
         sys.stderr.write("[note] 全局索引写不进去（%s）；manifest 在 %s，--list 会自动扫描回收目录。\n"
                          % (e, os.path.join(manifest["root"], manifest["id"])))
-
-
-def _now_iso():
-    return datetime.datetime.now().isoformat(timespec="seconds")
-
-
-def _mark_gone(rec_id, reason):
-    """给被永久删除的条目立墓碑。
-
-    2026-11-04 加：B 站评论「清之前该标一句已永久删除，不然还以为能捡回来」——
-    核代码后发现更糟：还原一条已被清掉的记录会**静默返回 ok:true / 0 项**，
-    看起来像成功。现在永久删除时留一条墓碑，还原时能明确说"没了、什么时候没的"。
-    """
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(GONE, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"id": rec_id, "gone_at": _now_iso(), "reason": reason},
-                               ensure_ascii=False) + "\n")
-    except OSError:
-        pass
-
-
-def _gone_map():
-    """id → {gone_at, reason}（后写的覆盖先写的）。"""
-    out = {}
-    try:
-        with open(GONE, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                    out[r.get("id")] = r
-                except Exception:
-                    continue
-    except OSError:
-        pass
-    return out
 
 
 def _record_from_manifest(d):
@@ -807,10 +837,12 @@ def _emit(obj, as_json):
     elif act == "purge":
         print("[永久删除] %s  %d 项" % (obj["id"], len(obj["items"])))
     elif act == "list":
-        for r in obj["items"]:
-            print("%s  %-14s %-7s %s  %d 项  %s" % (
-                r["id"], (r.get("session") or "-")[:14], (r.get("turnLabel") or "-"),
+        for n, r in enumerate(obj["items"], 1):
+            print("%2d) %s  %-14s %-7s %s  %d 项  %s" % (
+                n, r["id"], (r.get("session") or "-")[:14], (r.get("turnLabel") or "-"),
                 r["created"], len(r["items"]), r.get("sample", "")))
+        if obj["items"]:
+            print("[还原] --restore 1  或  --restore last  或  --restore <完整 id>")
 
 
 def _fail(code, message, hint, as_json):
@@ -826,12 +858,18 @@ def main():
     ap.add_argument("--yes", "-y", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--allow-outside", action="store_true")
+    ap.add_argument("--allow-tool-scratch", action="store_true",
+                    help="仅放行 dsh-tools\\ 下直接存放、文件名以 _ 开头的单个文件（清理一次性脚本用）；"
+                         "工具目录本身、子目录、正本一律仍拒")
     ap.add_argument("--allow", action="append", metavar="DIR",
                     help="额外允许删除的根目录（可重复）；也可用环境变量 SAFE_DELETE_ALLOW（分号分隔）")
+    ap.add_argument("--allow-dsh", action="store_true",
+                    help="[已失效，保留兼容] 2026-11-07 起 .dsh 不再整棵受保护；只保护 rules/ 与 storages/")
     ap.add_argument("--max-files", type=int, default=WARN_FILES)
     ap.add_argument("--max-bytes", type=int, default=WARN_BYTES)
     ap.add_argument("--list", action="store_true")
-    ap.add_argument("--restore", metavar="ID")
+    ap.add_argument("--restore", nargs="?", const="last", metavar="ID|序号|last",
+                    help="还原一条回收记录：--restore 1（--list 里的序号）/ --restore last / --restore <完整 id>")
     ap.add_argument("--purge", metavar="ID")
     ap.add_argument("--purge-older-than", type=float, metavar="DAYS")
     ap.add_argument("--trash-dir", metavar="DIR",
@@ -845,6 +883,9 @@ def main():
     ap.add_argument("--turn", type=int, metavar="N", help="覆盖轮次（默认从 DSH 取）")
     ap.add_argument("--show-cfg", action="store_true")
     args = ap.parse_args()
+    global ALLOW_DSH
+    if getattr(args, "allow_dsh", False):
+        ALLOW_DSH = True
     js = args.json
 
     if args.show_cfg:
@@ -867,6 +908,7 @@ def main():
         print("保留期：%s 天（回收后超过这个天数自动永久删除；0 = 不自动清）"
               % ("不自动清" if ret <= 0 else "%.0f" % ret))
         print("索引：%s" % INDEX)
+        print("墓碑：%s（永久删除过的条目；--restore 命中它会明确说「取不回来了」）" % GONE)
         return 0
 
     if args.list:
@@ -888,17 +930,24 @@ def main():
         return 0
 
     if args.restore:
-        recs = [r for r in _read_index() if r["id"] == args.restore]
-        gone = _gone_map().get(args.restore)
-        if gone:
-            _fail("gone_permanently",
-                  "这条已于 %s 被永久删除（%s），取不回来了。"
-                  % (gone.get("gone_at", "?"), gone.get("reason", "原因未记录")),
-                  "回收站只保「还没被永久删除」的那些；--list 能看到的都还能还原。", js)
-        if not recs:
-            _fail("no_such_id", "索引里没有这个 id：%s" % args.restore,
-                  "先 --list 看有哪些。", js)
-        rec = recs[-1]
+        lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
+        lively.sort(key=lambda r: r["created"], reverse=True)
+        key = str(args.restore)
+        if key == "last":
+            rec = lively[0] if lively else None
+        elif key.isdigit() and 1 <= int(key) <= len(lively):
+            rec = lively[int(key) - 1]
+        else:
+            rec = next((r for r in lively if r["id"] == key), None)
+        if not rec:
+            gone = _gone_map().get(key)
+            if gone:
+                _fail("gone_permanently",
+                      "这条已于 %s 被永久删除（%s），取不回来了。"
+                      % (gone.get("gone_at", "?"), gone.get("reason", "原因未记录")),
+                      "回收站只保「还没被永久删除」的那些；--list 能看到的都还能还原。", js)
+            _fail("no_such_id", "找不到这条回收记录：%s" % key,
+                  "先 --list 看编号，再 --restore 1 / --restore last。", js)
         alive = [it for it in rec["items"]
                  if it.get("dest") and os.path.exists(it.get("dest"))]
         if not alive:
@@ -910,8 +959,6 @@ def main():
         for it in alive:
             dest = it.get("dest")
             orig = it["orig"]
-            if not dest or not os.path.exists(dest):
-                continue
             os.makedirs(os.path.dirname(orig) or ".", exist_ok=True)
             try:
                 os.rename(dest, orig)
