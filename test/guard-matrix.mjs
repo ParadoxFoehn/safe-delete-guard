@@ -1,0 +1,104 @@
+// 离线回归：新版守卫的核心判断（不启动 DSH，不触碰真实删除）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { __test } from '../index.js';
+
+const { analyzeCommand } = __test;
+const WS = 'D:\\Harness工作区';
+let pass = 0, fail = 0;
+function opts(workdir = WS, extra = []) {
+  return { workdir, extraDirs: extra, workspaceRoot: WS, toolName: 'pwsh',
+    blockInline: true, scanWrapped: true, blockFlat: true,
+    reversible: 'py.cmd dsh-tools\\safe-delete.py', trusted: new Set() };
+}
+function deny(cmd, o = opts()) { return !!analyzeCommand(cmd, o); }
+function allow(cmd, o = opts()) { return !analyzeCommand(cmd, o); }
+function t(name, fn) {
+  try { if (fn()) { pass++; } else { fail++; console.log('FAIL ' + name); } }
+  catch (e) { fail++; console.log('ERROR ' + name + ': ' + e); }
+}
+
+// G1 豁免
+t('G1 allow safe-delete standalone', () => allow('py.cmd dsh-tools\\safe-delete.py "D:\\Harness工作区\\x.txt"'));
+t('G1 allow quoted absolute safe-delete', () => allow('& "D:\\Harness工作区\\dsh-tools\\py.cmd" "D:\\Harness工作区\\dsh-tools\\safe-delete.py" "D:\\Harness工作区\\x.txt"'));
+t('G1 allow quoted py.cmd safe-delete', () => allow('py.cmd "D:\\Harness工作区\\dsh-tools\\safe-delete.py" "D:\\Harness工作区\\x.txt"'));
+t('G1 allow dry-run', () => allow('py.cmd dsh-tools\\safe-delete.py "D:\\Harness工作区\\x.txt" --dry-run'));
+t('G1 block mixed ;', () => deny('echo safe-delete.py; Remove-Item x'));
+t('G1 block mixed reverse', () => deny('Remove-Item x; py.cmd dsh-tools\\safe-delete.py x'));
+t('G1 block whatif', () => deny('Remove-Item x -WhatIf'));
+t('G1 block whatif abbr', () => deny('Remove-Item x -wh'));
+t('G1 block whatif false', () => deny('Remove-Item x -WhatIf:$false'));
+t('G1 block subexpr', () => deny('echo $(Remove-Item x)'));
+t('G1 block pipe', () => deny('Remove-Item x | Out-Null'));
+t('G1 allow && safe-delete only', () => allow('cd C:\\x && & "D:\\Harness工作区\\dsh-tools\\py.cmd" "D:\\Harness工作区\\dsh-tools\\safe-delete.py" y'));
+t('G1 block && mixed delete', () => deny('cd C:\\x && py.cmd dsh-tools\\safe-delete.py y && Remove-Item z'));
+t('G1 block unclosed quote', () => deny('py.cmd dsh-tools\\safe-delete.py "x'));
+t('G1 allow cd ; safe-delete', () => allow('cd D:\\Harness工作区; py.cmd dsh-tools\\safe-delete.py x'));
+
+// G3 字符串字面量 / 动态原语 / here-string
+t('G3 allow literal rm', () => allow('git commit -m "rm -rf / doc"'));
+t('G3 allow literal rd pattern', () => allow('Select-String -Pattern "rd /s" file.txt'));
+t('G3 allow literal del', () => allow('Write-Output "del /s /q"'));
+t('G3 block python os.remove', () => deny('python -c "import os; os.remove(\'x\')"'));
+t('G3 allow python print literal', () => allow('python -c "print(\'os.remove\')"'));
+t('G3 allow git restore staged', () => allow('git restore --staged a.txt'));
+t('G3 block git restore worktree implicit', () => deny('git restore a.txt'));
+t('G3 block git restore -- path', () => deny('git restore -- a.txt'));
+t('G3 block git restore -W', () => deny('git restore -W a.txt'));
+t('G3 block git restore --worktree', () => deny('git restore --worktree a.txt'));
+t('G3 allow git restore literal in -m', () => allow('git commit -m "git restore file"'));
+t('G3 block dotnet File.Delete', () => deny('[System.IO.File]::Delete("x")'));
+t('G3 block dotnet IO.Directory.Delete', () => deny('[IO.Directory]::Delete("x", $true)'));
+t('G3 block bare rd', () => deny('rd x'));
+t('G3 block bare rmdir', () => deny('rmdir x'));
+t('G3 block python dynamic exec', () => deny('python -c "exec(chr(111)+chr(115))"'));
+t('G3 block here-string into python', () => deny("@'\nimport os\nos.remove('x')\n'@ | python -"));
+t('G3 allow grep literal cmd', () => allow('echo "cmd /c echo hi"'));
+
+// G2 包装器
+t('G2 block cmd rd', () => deny('cmd /c rd /s /q C:\\temp\\x'));
+t('G2 block cmd nested', () => deny('cmd /c cmd /c rd /s /q C:\\temp\\x'));
+t('G2 block powershell command', () => deny('powershell -Command "Remove-Item x -WhatIf"'));
+t('G2 block bash rm', () => deny('bash -c "rm -rf /tmp/x"'));
+t('G2 block wsl rm', () => deny('wsl rm -rf /tmp/x'));
+t('G2 block git bash rm', () => deny('git bash -c "rm -rf x"'));
+t('G2 block encoded', () => deny('powershell -EncodedCommand UgBlAG0AbwB2AGUALQBJAHQAZQBtACAAeAA='));
+
+// G4 Move/Rename
+t('G4 block variable move', () => deny('Move-Item $x D:\\Harness工作区\\y'));
+t('G4 block force move', () => deny('Move-Item D:\\Harness工作区\\a D:\\Harness工作区\\b -Force'));
+t('G4 block protected move', () => deny('Move-Item C:\\Windows\\a D:\\Harness工作区\\b'));
+t('G4 block existing target', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  fs.writeFileSync(path.join(d, 'a.txt'), 'a'); fs.writeFileSync(path.join(d, 'b.txt'), 'b');
+  return deny('Move-Item ' + path.join(d, 'a.txt') + ' ' + path.join(d, 'b.txt'), opts(d, [d]));
+});
+t('G4 allow safe move', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  fs.writeFileSync(path.join(d, 'a.txt'), 'a');
+  return allow('Move-Item ' + path.join(d, 'a.txt') + ' ' + path.join(d, 'b.txt'), opts(d, [d]));
+});
+
+// G5 脚本内容
+t('G5 block script content os.remove', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  fs.writeFileSync(path.join(d, 'bad.py'), "import os\nos.remove('x')\n");
+  return deny('python bad.py', opts(d, [d]));
+});
+t('G5 allow benign script', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  fs.writeFileSync(path.join(d, 'ok.py'), "print('hello')\n");
+  return allow('python ok.py', opts(d, [d]));
+});
+t('G5 allow safe-delete script', () => allow('python D:\\Harness工作区\\dsh-tools\\safe-delete.py x'));
+t('G5 block missing script', () => deny('python missing_xyz.py'));
+
+// G6 外部规则 warn
+t('G6 warn shutil.move', () => {
+  const r = analyzeCommand('python -c "import shutil; shutil.move(\'a\',\'b\')"', opts());
+  return !!r && !!r.warn;
+});
+
+console.log(`RESULT pass=${pass} fail=${fail}`);
+process.exit(fail ? 1 : 0);

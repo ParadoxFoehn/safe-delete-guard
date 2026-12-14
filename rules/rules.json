@@ -1,0 +1,14 @@
+[
+  {
+    "ruleId": "W003",
+    "severity": "warn",
+    "label": "shutil.move（可能覆盖目标；仅记日志）",
+    "pattern": "\\bshutil\\.move\\s*\\("
+  },
+  {
+    "ruleId": "W004",
+    "severity": "warn",
+    "label": "覆盖型写入（重定向/Set-Content -Force/Clear-Content/writeFileSync，仅记日志）",
+    "pattern": "\\b(?:clear-content|writefilesync)\\b|\\bset-content\\b[^\\n]*-force|(?:^|[^>])>(?![>&])"
+  }
+]

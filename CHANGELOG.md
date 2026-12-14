@@ -1,5 +1,69 @@
 # CHANGELOG
 
+## 1.2.12 - 2026-12-14
+
+### 补漏与日常顺手度
+
+- **R020**：修复 `[System.IO.File]::Delete` / `[System.IO.Directory]::Delete` 因前导 `\b` 失效的问题，
+  同时支持 `[IO.File]` / `[IO.Directory]` 简写。
+- **单点命令**：补拦裸 `rd` / `rmdir`（F007）；`git restore` 改细判——只有 `--staged` / `-S`
+  且不带 `--worktree` / `-W` 时放行，其余恢复工作区文件的用法（`git restore file`、`git restore --`、
+  `-W`、`--worktree`）拦截；`git commit -m` 等数据位里的字面量仍放行。
+- **路径词法**：双引号内的 Windows 路径保留反斜杠（`& "…\py.cmd" "…\safe-delete.py"`、
+  `py.cmd "…\safe-delete.py"` 都能正确识别为可逆通道）；`safe-delete.py` 命令引号不闭合时 fail-closed。
+- **文案**：删除拦截改成一步式默认 `safe-delete.py "<路径>"`（默认只进隔离区可还原），
+  多目标/`--glob`、`--dry-run` 与真删仅作补充；`safe-delete.py` 白名单外拒绝补 `--allow "<目录>"` 提示。
+- **测试**：`test/guard-matrix.mjs` 50/50 通过（新增引号路径、`.NET Delete`、`git restore`、裸 `rd/rmdir`
+  与混合链用例）。
+- **发布与文档**：README / `docs/DESIGN.md` 按 v1.2.12 全量重写并经 35B 审阅修正；测试题与 122B 作答
+  归档进 `docs/`；`package.json files` 加入 `test/**`，安装包可直接运行测试。
+- **审阅加固**：`safe-delete.py` 可逆通道与信任脚本改为精确路径匹配（去掉 `\dsh-tools\safe-delete.py`
+  后缀匹配的绕过面）；面板 API 同时校验 Host 头与 socket 来源地址。
+
+## 1.2.11 - 2026-12-14
+
+### 守卫（index.js）重构
+
+- **G1**：`safe-delete.py` 豁免改为单条 standalone 命令校验（`; & | && ||`、引号不闭合、
+  `-WhatIf` 等一律不再整串放行）；移除 `-WhatIf` 豁免。
+- **G2**：`cmd /c|/k`、`powershell -Command/-EncodedCommand`、`bash/sh -c`、`git bash -c`、
+  `wsl` 等包装器展开内层命令后再分析；嵌套超过 2 层或解析失败 fail-closed。
+- **G3**：命令位/数据位解析补洞（here-string 流向执行器、管道到执行器、`-c/-e` 内联代码、
+  引号内字面量不误拦、数据占位不再被规则命中）。
+- **G4**：`Move-Item`/`Rename-Item` 改为静态可证明才放行（同允许根、目标不存在、无 Force/Recurse/
+  通配/变量、不触碰保护路径、父目录无重解析）；`mv`、`robocopy /MOV` 仍拒。
+- **G5**：脚本落点与可信边界对齐：不再按文件名/所在目录放行，统一读脚本内容扫描；
+  `TOOL_WRAPPERS` 仍需路径解析，支持 PATH 查找；`trustedScripts` 仅白名单脚本内容豁免。
+- **G6**：补齐漏网删除/移动/动态执行语法（含 `remove-itemproperty` warn 等），规则外置
+  `rules/*.json`（坏规则单条跳过，默认规则仍随包）。
+- **G7**：审计日志补 `ruleId`、`severity`、`blockId`；新增 `test/replay-guard.mjs` 离线重放
+  （脱敏 fixture）与 `test/audit-after-block.mjs` 被拦后 5 分钟删除调用统计脚本。
+
+### 安全删除工具（tools/safe-delete.py）
+
+- **C1**：`文档` / `知识库` / `Memory` 改软保护：子项需 `--confirm-protected`，只能进隔离区，
+  禁止进系统回收站；目录本身和硬保护仍永远拒。
+- **C2**：新增 `--glob`（支持 `*`/`?`/`**`，先预检，无匹配报 `glob_empty`）、`--best-effort`
+  （跳过不合规项继续，结果进 `results[]`，保留旧字段）；
+- **C3**：多盘批量按卷分组，跨盘中途失败保留已完成 entries 并返回部分结果（`results[]` 标出未执行项）；
+- **C4**：白名单配置化：`$DSH_HOME\safe-delete.json`（`extraRoots`/`trustedScripts`/`trash`/
+  `retentionDays`/`lowFreeGb`/`lowPercent`），校验失败整份忽略并提示；优先级
+  命令行 > 环境变量 > 配置文件 > 默认；`--show-cfg` 显示来源优先级。
+- **C6**：`--list` 人类可读表格、`--open` 打开隔离区、`--restore <id> --to <dir>`、`--restore-all`
+  （支持 `--session`，需 `--yes`）、冲突自动改名 `.restored-时间戳`、`--purge` 支持多个 id（全部
+  校验后才删）；`--list`/`--restore` 等 JSON 保持机读。
+- **C7**：新增 `--unlink-link`：symlink/junction 只删链接本体，不跟随目标；Windows junction 实测通过
+  （目标文件仍在、链接已删）。
+- **C8**：manifest 增 `note`/`toolVersion`/`protectedOrigin`；`--dry-run` 回显 note；
+  `_do_trash` 移动前落 journal（逐步更新），失败按逆序回滚并返回已完成/已回滚/残留项。
+- **C5 保留期与自动清理**：按用户确认保持现状（默认 7 天、回收前顺手清理），未改动。
+
+### 测试
+
+- `test/guard-matrix.mjs` 37/37 通过；`test/replay-guard.mjs` fixture 11/11 通过；
+  `node --check index.js`、`py_compile` 通过；safe-delete CLI 实测 dry-run/glob/软保护/restore/
+  purge/跨盘部分失败 journal/`--unlink-link` junction 均通过。
+
 ## 1.2.10 - 2026-12-13
 
 ### 修复（版本分叉核查后合并：运行副本丢了 1.2.5 的墓碑）
@@ -97,6 +161,9 @@
 - `scanWrappedScripts`（默认 true）：关掉则退回旧行为（只查 `.cmd/.bat/.ps1`）。
 - `codeFlatDeletes`（默认 true）：`python`/`node` 工具是否也查单点删除。
 - `blockInlineDeletes`（默认 true）：是否拦「内联代码里直接删文件」（`python -c` / `node -e`）。
+
+> 注：`codeFlatDeletes` 在 1.2.11 起已移除——代码工具只匹配递归/整盘规则并扫描内联与脚本内容，
+> 不再查单点 FLAT 删除；`blockFlatDeletes` 只影响 shell 工具。
 
 ### 实测
 

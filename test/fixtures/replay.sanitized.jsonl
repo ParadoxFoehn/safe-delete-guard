@@ -1,0 +1,12 @@
+# 脱敏 fixture：只含通用占位路径，不含用户真实命令
+{"id":"block-recursive","command":"Remove-Item -Recurse -Force D:\\work\\demo","expect":"block"}
+{"id":"block-cmd-wrapper","command":"cmd /c rd /s /q D:\\work\\demo","expect":"block"}
+{"id":"block-inline-code","command":"python -c \"import os; os.remove('D:\\\\work\\\\demo.txt')\"","expect":"block"}
+{"id":"block-script-content","command":"D:\\Harness工作区\\dsh-tools\\demo.py","workdir":"D:\\Harness工作区","expect":"block"}
+{"id":"allow-echo-literal","command":"Write-Output \"never run del /s here\"","expect":"allow"}
+{"id":"allow-cmd-dir","command":"cmd /c dir","expect":"allow"}
+{"id":"allow-safe-delete-standalone","command":"py.cmd dsh-tools\\safe-delete.py D:\\tmp\\a.txt --dry-run","workdir":"D:\\Harness工作区","expect":"allow"}
+{"id":"block-whatif-alone","command":"Remove-Item -Recurse D:\\work\\demo -WhatIf","expect":"block"}
+{"id":"allow-safe-move","command":"Move-Item D:\\Harness工作区\\临时\\a.part D:\\Harness工作区\\临时\\a.bin","workdir":"D:\\Harness工作区","expect":"allow"}
+{"id":"block-unsafe-move","command":"Move-Item D:\\work\\a.txt D:\\work\\b.txt -Force","workdir":"D:\\Harness工作区","expect":"block"}
+{"id":"warn-clear-content","command":"Clear-Content D:\\work\\a.txt","expect":"warn"}

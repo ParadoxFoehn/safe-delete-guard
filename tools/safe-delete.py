@@ -42,6 +42,7 @@ safe-delete.py -- 可逆删除。默认把目标"回收"进同盘私有隔离区
 import argparse
 import ctypes
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -60,32 +61,65 @@ WORKSPACE = os.path.abspath(os.environ.get("SAFE_DELETE_HOME") or os.getcwd())
 TEMP = os.path.abspath(os.environ.get("TEMP") or r"C:\Windows\Temp")
 TRASH_DIRNAME = ".dsh-trash"
 WORKSPACE_TRASH = os.path.join(WORKSPACE, "_回收站")
+TOOL_VERSION = "1.2.12"
+DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(
+    os.environ.get("USERPROFILE", r"C:\Users\Default"), ".dsh")
+DSH_ROOT = os.environ.get("DSH_ROOT") or r"D:\Software\DeepSeekHarness"
 EXTRA_ROOTS = [p.strip() for p in (os.environ.get("SAFE_DELETE_ALLOW") or "").split(";") if p.strip()]
 CONFIG_PATH = os.path.join(os.environ.get("LOCALAPPDATA") or TEMP, "dsh-safe-delete", "config.json")
+USER_CONFIG_PATH = os.path.join(DSH_HOME, "safe-delete.json")
+_CFG_WARNINGS = []
+
+_KNOWN_CONFIG = {
+    "trash": str, "retentionDays": (int, float), "lowFreeGb": (int, float),
+    "lowPercent": (int, float), "extraRoots": list, "trustedScripts": list,
+}
+
+
+def _validate_config(obj, src):
+    if not isinstance(obj, dict):
+        _CFG_WARNINGS.append("配置不是 JSON 对象，忽略：%s" % src)
+        return {}
+    bad = []
+    for k, v in obj.items():
+        if k not in _KNOWN_CONFIG:
+            bad.append("未知 key %s" % k)
+        elif not isinstance(v, _KNOWN_CONFIG[k]):
+            bad.append("%s 类型错误" % k)
+        elif k in ("extraRoots", "trustedScripts") and any(not isinstance(x, str) for x in v):
+            bad.append("%s 必须为字符串数组" % k)
+    if bad:
+        _CFG_WARNINGS.append("配置校验失败（整份忽略）：%s：%s" % (src, "; ".join(bad)))
+        return {}
+    return dict(obj)
 
 
 def _load_config():
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            return json.load(f) or {}
-    except Exception:
-        return {}
+    merged = {}
+    for src in (CONFIG_PATH, USER_CONFIG_PATH):
+        if not os.path.isfile(src):
+            continue
+        try:
+            with open(src, encoding="utf-8-sig") as f:
+                merged.update(_validate_config(json.load(f), src))
+        except Exception as e:
+            _CFG_WARNINGS.append("配置读不了：%s（%s）" % (src, e))
+    return merged
 
 
 _CFG = _load_config()
+for _w in _CFG_WARNINGS:
+    sys.stderr.write("[配置] %s\n" % _w)
 
 # 隔离区目录：命令行 > 环境变量 > 配置文件 > 盘根默认
 TRASH_OVERRIDE = ((os.environ.get("SAFE_DELETE_TRASH") or "").strip()
                   or (str(_CFG.get("trash") or "").strip()) or None)
-# 自动清理：隔离区里的东西放满这么多天就永久删除；0 = 不自动清
+# 保留期与自动清理保持现状（用户 2026-12-14 明确：C5 不改；默认 7 天）
 try:
     RETENTION_DAYS = float(os.environ.get("SAFE_DELETE_RETENTION_DAYS")
                            or _CFG.get("retentionDays") or 7)
 except (TypeError, ValueError):
     RETENTION_DAYS = 7.0
-DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(
-    os.environ.get("USERPROFILE", r"C:\Users\Default"), ".dsh")
-DSH_ROOT = os.environ.get("DSH_ROOT") or r"D:\Software\DeepSeekHarness"
 # C 盘 DSH 主目录默认受保护；显式要求时才放开一个口子（--allow-dsh 或环境变量）
 ALLOW_DSH = (os.environ.get("SAFE_DELETE_ALLOW_DSH") or "").strip().lower() not in ("", "0", "false")
 STATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or TEMP, "dsh-safe-delete")
@@ -142,11 +176,14 @@ def _drive_root(path):
     return os.path.splitdrive(os.path.abspath(path))[0] + "\\"
 
 
-def _protected():
-    """(不可删前缀, 不可删祖先) 两组：前者＝目标落在里面就拒；后者＝目标是它的父目录也拒。
+def _protected_layers():
+    """(硬保护前缀, 不可删祖先, 软保护前缀) 三组。
 
     只收**真实存在**的路径——不存在的路径按字符串算祖先会误伤
     （比如把 D:\\projects 当成 D:\\projects\\文档 的祖先）。
+
+    硬保护：落在里面永远拒；软保护（文档/知识库/Memory）：
+    目标本身可删（需 --confirm-protected，且只能进隔离区），但绝不删根目录本身。
     """
     up = os.environ.get("USERPROFILE", "")
     local = os.environ.get("LOCALAPPDATA", "")
@@ -163,19 +200,19 @@ def _protected():
         r"C:\PerfLogs",
         DSH_ROOT,
         os.path.join(WORKSPACE, "dsh-tools"),
-        os.path.join(WORKSPACE, "文档"),
-        os.path.join(WORKSPACE, "Memory"),
-        os.path.join(WORKSPACE, "知识库"),
+        os.path.join(WORKSPACE, "dsh-plugins", "safe-delete-guard"),
+        os.path.join(WORKSPACE, "dsh-tools", "safe-delete.py"),
         WORKSPACE_TRASH,
     ]
     if DSH_HOME:
-        # 2026-11-07 用户定：`.dsh` 整体不再受保护——
-        # 移动/改名另有插件闸（safe-delete-guard 拦 Move/Rename），
-        # 本工具删除又是同盘改名进隔离区、可 --restore 还原，两道保险都在。
-        # 只保留两处硬保护：规则（rules）与客户端存储（storages）。
         under.append(os.path.join(DSH_HOME, "rules"))
         under.append(os.path.join(DSH_HOME, "storages"))
-    ancestor = list(under) + [
+    soft = [
+        os.path.join(WORKSPACE, "文档"),
+        os.path.join(WORKSPACE, "知识库"),
+        os.path.join(WORKSPACE, "Memory"),
+    ]
+    ancestor = list(under) + list(soft) + [
         WORKSPACE,
         os.path.join(WORKSPACE, "会话"),
         TEMP,
@@ -196,14 +233,26 @@ def _protected():
             continue
         seen.add(k)
         uniq_under.append(p)
-    seen2 = set()
-    for p in ancestor:
+    seen2, uniq_soft = set(), []
+    for p in soft:
         k = _nc(p)
         if k in seen2 or not os.path.exists(p):
             continue
         seen2.add(k)
+        uniq_soft.append(p)
+    seen3 = set()
+    for p in ancestor:
+        k = _nc(p)
+        if k in seen3 or not os.path.exists(p):
+            continue
+        seen3.add(k)
         uniq_anc.append(p)
-    return uniq_under, uniq_anc
+    return uniq_under, uniq_anc, uniq_soft
+
+
+def _protected():
+    hard, anc, soft = _protected_layers()
+    return hard + soft, anc
 
 
 def _allow_roots(extra=None):
@@ -211,8 +260,19 @@ def _allow_roots(extra=None):
 
     `.dsh` 加进来是因为用户定了：它不再整棵受保护（rules/ 与 storages/ 仍单独保护）。
     """
-    roots = [TEMP, WORKSPACE, DSH_HOME] + EXTRA_ROOTS + list(extra or [])
-    return [os.path.abspath(r) for r in roots if r]
+    cfg_extra = _CFG.get("extraRoots") or []
+    roots = ([TEMP, WORKSPACE, DSH_HOME] + EXTRA_ROOTS + list(cfg_extra)
+             + list(extra or []))
+    out, seen = [], set()
+    for r in roots:
+        if not isinstance(r, str) or not r.strip():
+            continue
+        ap = os.path.abspath(r)
+        k = _nc(ap)
+        if k not in seen:
+            seen.add(k)
+            out.append(ap)
+    return out
 
 
 def _free_bytes(path):
@@ -372,13 +432,14 @@ def _measure(path):
 
 
 def _check(path, args):
-    """通过就返回 (kind, files, bytes)；不合规抛 Refuse。"""
+    """通过就返回 (kind, files, bytes, protectedOrigin)；不合规抛 Refuse。"""
     ap = os.path.abspath(path)
     if not os.path.exists(ap):
         raise Refuse("not_found", "不存在：%s" % ap, "拼错路径了？换一个再试。")
     if len(_nc(ap)) <= 3:
         raise Refuse("drive_root", "拒绝删除盘符根目录：%s" % ap, "盘根一律不动。")
-    under, ancestor = _protected()
+    hard, ancestor, soft = _protected_layers()
+    protected_origin = False
     # 2026-10-30：工具目录整体受保护，导致"自己写的一次性补丁脚本"也清不掉。
     # 开一个窄口子：仅 --allow-tool-scratch + 直接位于 dsh-tools 下 + 普通文件 + 名字以 _ 开头。
     # 目录、子目录里的文件、工具正本（不看名字）都不受影响。
@@ -390,12 +451,25 @@ def _check(path, args):
         and _nc(os.path.dirname(ap)) == _nc(tool_dir)
     )
     if not _under(ap, TEMP):
-        for p in under:
+        for p in hard:
             if _under(ap, p):
                 if scratch_ok and _nc(p) == _nc(tool_dir):
                     continue
                 raise Refuse("protected", "拒绝删除受保护目录：%s" % p,
                              "系统目录 / 工具目录 / 规则目录一律不可删；要清理请指明它下面的具体子项。")
+        for p in soft:
+            if _under(ap, p):
+                if _nc(ap) == _nc(p):
+                    raise Refuse("protected_self", "这是受保护的根目录本身，不能删：%s" % p,
+                                 "要清理就指向它下面的具体子项。")
+                if not getattr(args, "confirm_protected", False):
+                    raise Refuse("protected",
+                                 "目标在软保护目录里：%s（%s）" % (ap, p),
+                                 "确认要删就加 --confirm-protected；只能进隔离区，不能进系统回收站。")
+                if getattr(args, "to", "trash") == "bin":
+                    raise Refuse("protected_bin", "软保护目录里的东西不能直接进系统回收站：%s" % ap,
+                                 "它进回收站后不归本工具管；改用默认隔离区（去掉 --to bin）。")
+                protected_origin = True
     for p in ancestor:
         if _nc(p) == _nc(ap):
             raise Refuse("protected_self", "这是受保护的根目录本身，不能删：%s" % p,
@@ -408,14 +482,16 @@ def _check(path, args):
                      "永久删除用 --purge <id> --yes。")
     if _is_reparse(ap):
         raise Refuse("reparse", "目标是 symlink / junction，不跟着走：%s" % ap,
-                     "要删链接本身请先手工 os.unlink，或明确告诉我你指的是链接还是目标。")
+                     "只删链接本身用 --unlink-link；要删目标请换成真实路径。")
     allowed = _allow_roots(getattr(args, "allow", None))
     if not any(_under(ap, r) for r in allowed):
         if not args.allow_outside:
             raise Refuse("outside", "不在允许删除的根目录内：%s" % ap,
-                         "白名单：%s。确实要删加 --allow-outside。"
-                         % " ; ".join(allowed))
-    return _measure(ap)
+                         "白名单：%s。长期请把所在目录加进 safe-delete.json 的 extraRoots；"
+                         "本次临时放行：加 --allow \"%s\"（或 --allow-outside）。"
+                         % (" ; ".join(allowed), os.path.dirname(ap)))
+    kind, files, size = _measure(ap)
+    return kind, files, size, protected_origin
 
 
 def _unhide(path):
@@ -570,6 +646,20 @@ def _do_trash(items, args):
                      "检查 sandbox 策略；别改成直接删，先告诉我。")
     entry_dir = os.path.join(root, sess, tdir, entry_id)
     _unhide(root)
+    note = getattr(args, "note", None) or ""
+    protected_origin = any(bool(i.get("protectedOrigin")) for i in items)
+    journal_path = os.path.join(entry_dir, "journal.json")
+    journal = {
+        "id": entry_id, "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        "root": root, "entryRel": os.path.relpath(entry_dir, root),
+        "session": sess, "turn": turn, "turnLabel": tdir, "note": note,
+        "items": items, "moved": [], "status": "in_progress",
+    }
+    try:
+        with open(journal_path, "w", encoding="utf-8") as f:
+            json.dump(journal, f, ensure_ascii=False, indent=1)
+    except OSError:
+        pass
     moved = []
     for it in items:
         src = it["orig"]
@@ -582,13 +672,38 @@ def _do_trash(items, args):
         try:
             os.rename(src, dest)
         except OSError as e:
+            # 逆序回滚已移动项；回滚失败如实报告，不掩盖部分状态
+            rolled, rollback_failed = [], []
+            for done in reversed(moved):
+                try:
+                    os.rename(done["dest"], done["orig"])
+                    rolled.append(done["orig"])
+                except OSError:
+                    rollback_failed.append({"orig": done["orig"], "dest": done["dest"]})
+            journal["moved"] = [{"orig": m["orig"], "dest": m["dest"]} for m in moved]
+            journal["status"] = "failed"
+            journal["failed"] = {"orig": src, "dest": dest, "error": str(e),
+                                 "rolledBack": rolled, "rollbackFailed": rollback_failed}
+            try:
+                with open(journal_path, "w", encoding="utf-8") as f:
+                    json.dump(journal, f, ensure_ascii=False, indent=1)
+            except OSError:
+                pass
             raise Refuse("move_failed", "移动到隔离区失败：%s -> %s（%s）" % (src, dest, e),
-                         "同盘改名失败通常是权限或被占用；先别重试，告诉我具体路径。")
+                         "同盘改名失败通常是权限或被占用；已回滚 %d 项，回滚失败 %d 项；journal 在 %s。"
+                         % (len(rolled), len(rollback_failed), journal_path))
         moved.append(dict(it, dest=dest))
+        journal["moved"] = [{"orig": m["orig"], "dest": m["dest"]} for m in moved]
+        try:
+            with open(journal_path, "w", encoding="utf-8") as f:
+                json.dump(journal, f, ensure_ascii=False, indent=1)
+        except OSError:
+            pass
     manifest = {
         "id": entry_id,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "tool": "safe-delete.py",
+        "toolVersion": TOOL_VERSION,
         "mode": "trash",
         "root": root,
         "session": sess,
@@ -596,10 +711,16 @@ def _do_trash(items, args):
         "turnLabel": tdir,
         "entryRel": os.path.relpath(entry_dir, root),
         "cwd": os.getcwd(),
+        "note": note,
+        "protectedOrigin": protected_origin,
         "items": moved,
     }
     with open(os.path.join(entry_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
+    try:
+        os.remove(journal_path)
+    except OSError:
+        pass
     _append_index(manifest)
     return entry_id, root, moved
 
@@ -653,6 +774,9 @@ def _append_index(manifest):
         "items": [{"orig": i["orig"], "dest": i.get("dest"), "kind": i["kind"],
                    "files": i["files"], "bytes": i["bytes"]} for i in manifest["items"]],
         "cwd": manifest.get("cwd"),
+        "note": manifest.get("note", ""),
+        "protectedOrigin": bool(manifest.get("protectedOrigin")),
+        "toolVersion": manifest.get("toolVersion", ""),
     }
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
@@ -680,6 +804,9 @@ def _record_from_manifest(d):
             "session": d.get("session") or "",
             "turn": d.get("turn"),
             "turnLabel": d.get("turnLabel") or "",
+            "note": d.get("note", ""),
+            "protectedOrigin": bool(d.get("protectedOrigin")),
+            "toolVersion": d.get("toolVersion", ""),
         }
     except Exception:
         return None
@@ -800,6 +927,35 @@ def _human(n):
     return "%d B" % n
 
 
+def _batch_results(plan, errs, entries=None, moved_only=False, failure=None):
+    """统一批量结果：每项 ok/reason/entry（保留旧字段兼容）。"""
+    entry_for = {}
+    for ent in entries or []:
+        info = {"id": ent.get("id"), "root": ent.get("root")}
+        for it in ent.get("items", []) or []:
+            try:
+                entry_for[_nc(it["orig"])] = info
+            except Exception:
+                pass
+    out = []
+    for it in plan or []:
+        rec = {"path": it.get("orig"), "ok": True, "kind": it.get("kind"),
+               "files": it.get("files"), "bytes": it.get("bytes")}
+        ent = entry_for.get(_nc(it.get("orig") or ""))
+        if ent:
+            rec["entry"] = ent
+        elif moved_only:
+            f = failure or {}
+            rec["ok"] = False
+            rec["code"] = f.get("code", "not_moved")
+            rec["reason"] = f.get("message", "未执行（前一组失败后中止）")
+        out.append(rec)
+    for er in errs or []:
+        out.append({"path": er.get("path"), "ok": False, "code": er.get("code"),
+                    "reason": er.get("message"), "hint": er.get("hint", "")})
+    return out
+
+
 def _emit(obj, as_json):
     if as_json:
         print(json.dumps(obj, ensure_ascii=False))
@@ -814,18 +970,37 @@ def _emit(obj, as_json):
         return
     act = obj.get("action")
     if act == "trash":
-        print("[回收] %s  %d 项 / %d 个文件 / %s" % (obj["id"], len(obj["items"]),
-                                                  sum(i["files"] for i in obj["items"]),
-                                                  _human(sum(i["bytes"] for i in obj["items"]))))
-        for i in obj["items"]:
-            print("   - %s  ->  %s" % (i["orig"], i["dest"]))
-        print("[还原] %s --restore %s" % (_launch(), obj["id"]))
+        entries = obj.get("entries") or [{"id": obj.get("id"), "items": obj.get("items", [])}]
+        for ent in entries:
+            its = ent.get("items", [])
+            print("[回收] %s  %d 项 / %d 个文件 / %s" % (
+                ent.get("id"), len(its), sum(i["files"] for i in its),
+                _human(sum(i["bytes"] for i in its))))
+            for i in its:
+                mark = "  [软保护来源]" if i.get("protectedOrigin") else ""
+                print("   - %s  ->  %s%s" % (i["orig"], i["dest"], mark))
+        if len(entries) == 1:
+            print("[还原] %s --restore %s" % (_launch(), entries[0].get("id")))
+        for er in obj.get("skipped_errors", []) or []:
+            print("[跳过] %s（%s）" % (er.get("path"), er.get("message")))
     elif act == "dry_run":
-        print("[预演] 会回收 %d 项 / %d 个文件 / %s" % (len(obj["items"]),
+        if obj.get("unlink_link"):
+            print("[预演] 会删除 %d 个链接本身" % len(obj["items"]))
+        else:
+            print("[预演] 会回收 %d 项 / %d 个文件 / %s" % (len(obj["items"]),
                                                  sum(i["files"] for i in obj["items"]),
                                                  _human(sum(i["bytes"] for i in obj["items"]))))
         for i in obj["items"]:
-            print("   - %s  (%s, %d 个文件)" % (i["orig"], i["kind"], i["files"]))
+            if "link" in i:
+                print("   - %s  (链接)" % i["link"])
+            else:
+                print("   - %s  (%s, %d 个文件)%s" % (
+                    i["orig"], i["kind"], i["files"],
+                    "  [软保护]" if i.get("protectedOrigin") else ""))
+        if obj.get("note"):
+            print("   备注：%s" % obj["note"])
+        for er in obj.get("skipped_errors", []) or []:
+            print("[跳过] %s（%s）" % (er.get("path"), er.get("message")))
     elif act == "bin":
         print("[回收站] %d 项已进系统回收站" % len(obj["items"]))
         for i in obj["items"]:
@@ -834,26 +1009,148 @@ def _emit(obj, as_json):
         print("[还原] %d 项" % len(obj["items"]))
         for i in obj["items"]:
             print("   - %s" % i["orig"])
+        for f in obj.get("failed", []) or []:
+            print("   ! 失败 %s：%s" % (f.get("orig"), f.get("error")))
+    elif act == "restore_all":
+        for r in obj.get("results", []):
+            print("[还原] %s  %d 项成功 / %d 项失败" % (
+                r.get("id"), len(r.get("restored", [])), len(r.get("failed", []))))
+    elif act == "unlink_link":
+        print("[链接] 已删除 %d 个链接本身" % len(obj["items"]))
+        for i in obj["items"]:
+            print("   - %s" % i.get("link"))
     elif act == "purge":
         print("[永久删除] %s  %d 项" % (obj["id"], len(obj["items"])))
     elif act == "list":
         for n, r in enumerate(obj["items"], 1):
-            print("%2d) %s  %-14s %-7s %s  %d 项  %s" % (
+            total_bytes = sum(i.get("bytes") or 0 for i in r["items"])
+            mark = " [软保护]" if r.get("protectedOrigin") else ""
+            print("%2d) %s  %-14s %-7s %s  %d 项 %s  %s%s%s" % (
                 n, r["id"], (r.get("session") or "-")[:14], (r.get("turnLabel") or "-"),
-                r["created"], len(r["items"]), r.get("sample", "")))
+                r["created"], len(r["items"]), _human(total_bytes), r.get("sample", ""),
+                mark,
+                ("  备注：" + r.get("note", "")) if r.get("note") else ""))
         if obj["items"]:
-            print("[还原] --restore 1  或  --restore last  或  --restore <完整 id>")
+            print("[还原] --restore 1  或  --restore last  或  --restore <完整 id>  "
+                  "或 --restore-all --yes")
 
 
 def _fail(code, message, hint, as_json):
     _emit({"ok": False, "error": {"code": code, "message": message, "hint": hint}}, as_json)
-    raise SystemExit(2)
+    raise SystemExit(1 if code in (
+        "move_failed", "trash_unwritable", "restore_failed", "restore_partial",
+        "bin_failed", "unlink_failed") else 2)
+
+
+def _expand_glob(pattern):
+    """手工展开 glob（不把通配符交给 PowerShell/CMD）；** 递归，不跟 symlink/junction。"""
+    pat = os.path.abspath(pattern)
+    drive, rest = os.path.splitdrive(pat)
+    parts = [p for p in rest.replace("/", "\\").split("\\") if p]
+    cands = [drive + "\\"]
+    for part in parts:
+        nxt = []
+        if part == "**":
+            for base in cands:
+                if not os.path.isdir(base) or _is_reparse(base):
+                    continue
+                for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                    dirnames[:] = [d for d in dirnames
+                                   if not _is_reparse(os.path.join(dirpath, d))]
+                    nxt.append(dirpath)
+                    for fn in filenames:
+                        nxt.append(os.path.join(dirpath, fn))
+        else:
+            for base in cands:
+                if not os.path.isdir(base):
+                    continue
+                try:
+                    entries = list(os.scandir(base))
+                except OSError:
+                    continue
+                for ent in entries:
+                    if fnmatch.fnmatch(ent.name.lower(), part.lower()):
+                        nxt.append(ent.path)
+        cands = nxt
+    return sorted({os.path.abspath(p) for p in cands if os.path.lexists(p)})
+
+
+def _check_link(path, args):
+    """只删链接本身（junction/symlink），不跟着目标走。返回链接绝对路径。"""
+    ap = os.path.abspath(path)
+    if not os.path.lexists(ap):
+        raise Refuse("not_found", "不存在：%s" % ap, "拼错路径了？")
+    if not _is_reparse(ap):
+        raise Refuse("not_link", "不是 symlink / junction：%s" % ap, "普通文件请走正常删除。")
+    if len(_nc(ap)) <= 3:
+        raise Refuse("drive_root", "拒绝删除盘符根目录：%s" % ap)
+    hard, ancestor, soft = _protected_layers()
+    for p in hard + soft:
+        if _under(ap, p):
+            if getattr(args, "allow_tool_scratch", False):
+                tool_dir = os.path.join(WORKSPACE, "dsh-tools")
+                if (os.path.isfile(ap) or _is_reparse(ap)) and os.path.basename(ap).startswith("_") \
+                        and _nc(os.path.dirname(ap)) == _nc(tool_dir) and _nc(p) == _nc(tool_dir):
+                    continue
+            raise Refuse("protected", "拒绝删除受保护目录里的链接：%s（%s）" % (ap, p))
+    for p in ancestor:
+        if _nc(p) == _nc(ap):
+            raise Refuse("protected_self", "这是受保护的根目录本身，不能删：%s" % p)
+    allowed = _allow_roots(getattr(args, "allow", None))
+    if not any(_under(ap, r) for r in allowed) and not getattr(args, "allow_outside", False):
+        raise Refuse("outside", "不在允许删除的根目录内：%s" % ap,
+                     "白名单：%s。本次临时放行：加 --allow \"%s\"（或 --allow-outside）。"
+                     % (" ; ".join(allowed), os.path.dirname(ap)))
+    return ap
+
+
+def _restore_one(rec, args, to_dir=None, renamed_used=None):
+    """还原一条记录；逐项继续，不因单项失败丢下其余项。返回 (restored, failed, leftover)。"""
+    alive = [it for it in rec.get("items", [])
+             if it.get("dest") and os.path.lexists(it.get("dest"))]
+    restored, failed = [], []
+    for it in alive:
+        dest = it.get("dest")
+        orig = it["orig"]
+        try:
+            os.makedirs(os.path.dirname(orig) or ".", exist_ok=True)
+        except OSError:
+            pass
+        target = os.path.join(to_dir, os.path.basename(orig.rstrip("\\")) or "item") \
+            if to_dir else orig
+        if to_dir:
+            try:
+                os.makedirs(to_dir, exist_ok=True)
+            except OSError as e:
+                failed.append({"orig": orig, "dest": dest, "error": str(e)})
+                continue
+        if to_dir and os.path.exists(target):
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            target = target + ".restored-" + ts
+        try:
+            os.rename(dest, target)
+            restored.append({"orig": orig, "target": target})
+        except OSError as e:
+            failed.append({"orig": orig, "dest": dest, "error": str(e)})
+    leftover = [it for it in rec.get("items", [])
+                if it.get("dest") and os.path.lexists(it.get("dest"))]
+    entry_dir = rec.get("entry_dir", "")
+    if not leftover and entry_dir and os.path.isdir(entry_dir):
+        left = [n for n in os.listdir(entry_dir) if n != "manifest.json"]
+        if not left:
+            try:
+                os.remove(os.path.join(entry_dir, "manifest.json"))
+                os.rmdir(entry_dir)
+            except OSError:
+                pass
+    return restored, failed, leftover
 
 
 def main():
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("paths", nargs="*")
-    ap.add_argument("--to", choices=["trash", "bin"], default="trash")
+    ap.add_argument("--to", default="trash",
+                    help="回收模式 trash（默认）/ bin（系统回收站）；还原时也可作目标目录")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", "-y", action="store_true")
     ap.add_argument("--json", action="store_true")
@@ -863,6 +1160,18 @@ def main():
                          "工具目录本身、子目录、正本一律仍拒")
     ap.add_argument("--allow", action="append", metavar="DIR",
                     help="额外允许删除的根目录（可重复）；也可用环境变量 SAFE_DELETE_ALLOW（分号分隔）")
+    ap.add_argument("--confirm-protected", action="store_true",
+                    help="允许删除软保护目录（文档/知识库/Memory）内的子项；只能进隔离区")
+    ap.add_argument("--glob", action="append", metavar="PATTERN",
+                    help="glob 模式（可重复）；由本工具展开，路径仍须在允许根内")
+    ap.add_argument("--best-effort", action="store_true",
+                    help="多路径时跳过不合规项，处理其余项（默认全部预检，有一项失败全不做）")
+    ap.add_argument("--allow-cross-drive-bin", action="store_true",
+                    help="允许 --to bin 跨卷（需同时加 --yes；默认拒绝）")
+    ap.add_argument("--note", metavar="TEXT", help="写入 manifest 的备注（说明这次删除的目的）")
+    ap.add_argument("--open", action="store_true", help="在资源管理器打开隔离区目录（--list 后也可用）")
+    ap.add_argument("--unlink-link", action="store_true",
+                    help="只删除 symlink/junction 链接本身（不跟目标）；仍禁止系统/软保护目录")
     ap.add_argument("--allow-dsh", action="store_true",
                     help="[已失效，保留兼容] 2026-11-07 起 .dsh 不再整棵受保护；只保护 rules/ 与 storages/")
     ap.add_argument("--max-files", type=int, default=WARN_FILES)
@@ -870,7 +1179,9 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--restore", nargs="?", const="last", metavar="ID|序号|last",
                     help="还原一条回收记录：--restore 1（--list 里的序号）/ --restore last / --restore <完整 id>")
-    ap.add_argument("--purge", metavar="ID")
+    ap.add_argument("--restore-all", action="store_true",
+                    help="还原全部存活记录（可配 --session 过滤）；需 --yes")
+    ap.add_argument("--purge", nargs="+", metavar="ID")
     ap.add_argument("--purge-older-than", type=float, metavar="DAYS")
     ap.add_argument("--trash-dir", metavar="DIR",
                     help="自定义隔离区目录（必须与目标同卷）；也可用环境变量 SAFE_DELETE_TRASH")
@@ -889,13 +1200,20 @@ def main():
     js = args.json
 
     if args.show_cfg:
-        under, ancestor = _protected()
+        hard, ancestor, soft = _protected_layers()
+        print("safe-delete.py 版本：%s" % TOOL_VERSION)
         print("允许删除的根：")
         for r in _allow_roots():
             print("  + %s" % _long(r))
-        print("永远拒绝（落在下面的目标）：")
-        for r in under:
+        print("永远拒绝（硬保护）：")
+        for r in hard:
             print("  - %s" % _long(r))
+        print("软保护（目录本身永远拒；子项需 --confirm-protected，只能进隔离区）：")
+        for r in soft:
+            print("  ~ %s" % _long(r))
+        print("受信任脚本（免内容扫描，仅 TOOL_WRAPPERS 等工具目录内）：")
+        for r in (_CFG.get("trustedScripts") or []):
+            print("  * %s" % r)
         print("永远拒绝（目标是它的祖先）：")
         for r in ancestor:
             print("  - %s" % _long(r))
@@ -909,6 +1227,17 @@ def main():
               % ("不自动清" if ret <= 0 else "%.0f" % ret))
         print("索引：%s" % INDEX)
         print("墓碑：%s（永久删除过的条目；--restore 命中它会明确说「取不回来了」）" % GONE)
+        print("配置文件：%s（旧） + %s（用户）" % (CONFIG_PATH, USER_CONFIG_PATH))
+        print("配置优先级：命令行 --allow/--trash-dir > 环境变量 SAFE_DELETE_ALLOW/SAFE_DELETE_TRASH"
+              " > 配置文件 > 内置默认（多来源的允许根累加）")
+        print("默认隔离区：%s" % "<盘符>:\\.dsh-trash")
+        if args.open:
+            for r in _all_trash_roots([args.trash_dir] if args.trash_dir else []):
+                if os.path.isdir(r):
+                    try:
+                        os.startfile(r)
+                    except OSError:
+                        pass
         return 0
 
     if args.list:
@@ -927,9 +1256,77 @@ def main():
         if not js and gone_ids:
             print("另有 %d 条已被永久删除（自动清理 / --purge），还原不了；明细在 %s"
                   % (len(gone_ids), GONE))
+        if args.open:
+            for r in _all_trash_roots([args.trash_dir] if args.trash_dir else []):
+                if os.path.isdir(r):
+                    try:
+                        os.startfile(r)
+                    except OSError:
+                        pass
         return 0
 
-    if args.restore:
+    if args.unlink_link:
+        if not args.paths:
+            _fail("no_path", "没有给链接路径。", "用法：%s --unlink-link <链接>" % _launch(), js)
+        items, errs = [], []
+        for raw in args.paths:
+            try:
+                ap = _check_link(raw, args)
+                items.append({"link": ap})
+            except Refuse as e:
+                errs.append({"path": raw, "code": e.code, "message": e.message, "hint": e.hint})
+        if errs and not args.best_effort:
+            _emit({"ok": False, "errors": errs, "error": errs[0]}, js)
+            return 2
+        if args.dry_run:
+            _emit({"ok": True, "action": "dry_run", "unlink_link": True,
+                   "items": items, "errors": errs}, js)
+            return 0
+        done, failed = [], []
+        for it in items:
+            try:
+                p = it["link"]
+                if _is_reparse(p) and os.path.isdir(p) and not os.path.islink(p):
+                    os.rmdir(p)
+                else:
+                    os.unlink(p)
+                done.append({"link": p})
+            except OSError as e:
+                failed.append({"link": it["link"], "error": str(e)})
+        if failed:
+            _emit({"ok": False, "action": "unlink_link", "items": done,
+                   "failed": failed, "errors": errs,
+                   "error": {"code": "unlink_failed", "message": "删除链接失败 %d 项" % len(failed),
+                             "hint": "检查占用/权限后重试。"}}, js)
+            return 1
+        _emit({"ok": True, "action": "unlink_link", "items": done, "errors": errs}, js)
+        return 0
+
+    if args.restore or args.restore_all:
+        if args.restore_all:
+            lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
+            if args.session:
+                lively = [r for r in lively if (r.get("session") or "") == args.session]
+            lively.sort(key=lambda r: r["created"], reverse=True)
+            if not lively:
+                _emit({"ok": True, "action": "restore_all", "items": []}, js)
+                return 0
+            if not args.yes:
+                _fail("need_yes", "还原全部 %d 条，需要 --yes：" % len(lively)
+                      + ", ".join(r["id"] for r in lively),
+                      "先 --list 确认，再带 --yes。", js)
+            results, any_fail = [], False
+            for rec in lively:
+                restored, failed, leftover = _restore_one(rec, args, None)
+                if failed:
+                    any_fail = True
+                results.append({"id": rec["id"], "restored": restored,
+                                "failed": failed, "leftover": leftover})
+            _emit({"ok": not any_fail, "action": "restore_all", "results": results,
+                   **({"error": {"code": "restore_partial",
+                                 "message": "部分还原失败", "hint": "见 results[].failed"}}
+                      if any_fail else {})}, js)
+            return 1 if any_fail else 0
         lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
         lively.sort(key=lambda r: r["created"], reverse=True)
         key = str(args.restore)
@@ -948,39 +1345,29 @@ def main():
                       "回收站只保「还没被永久删除」的那些；--list 能看到的都还能还原。", js)
             _fail("no_such_id", "找不到这条回收记录：%s" % key,
                   "先 --list 看编号，再 --restore 1 / --restore last。", js)
-        alive = [it for it in rec["items"]
-                 if it.get("dest") and os.path.exists(it.get("dest"))]
-        if not alive:
-            # 记录还在但目录没了：旧版会静默返回 ok:true / 0 项，看着像成功
+        to_dir = os.path.abspath(args.to) if args.to not in ("trash", "bin") else None
+        restored, failed, leftover = _restore_one(rec, args, to_dir)
+        if not restored and failed:
+            _fail("restore_failed", "还原失败：%s" % failed[0].get("error", ""),
+                  "目标可能已被重新创建，先处理冲突再试；系统/软保护目录不在此处处理。", js)
+        if not restored:
             _fail("restore_unavailable",
                   "这条的目录已经不在了（可能被自动清理永久删除），没有可还原的内容。",
-                  "先 --list 看还能还原哪些；想保住更久就调大保留天数（--retention-days）。", js)
-        items = []
-        for it in alive:
-            dest = it.get("dest")
-            orig = it["orig"]
-            os.makedirs(os.path.dirname(orig) or ".", exist_ok=True)
-            try:
-                os.rename(dest, orig)
-            except OSError as e:
-                _fail("restore_failed", "还原失败：%s（%s）" % (orig, e),
-                      "目标可能已被重新创建，先处理冲突再试。", js)
-            items.append({"orig": orig})
-        entry_dir = rec.get("entry_dir", "")
-        if entry_dir and os.path.isdir(entry_dir):
-            left = [n for n in os.listdir(entry_dir) if n != "manifest.json"]
-            if not left:
-                try:
-                    os.remove(os.path.join(entry_dir, "manifest.json"))
-                    os.rmdir(entry_dir)
-                except OSError:
-                    pass
-        _emit({"ok": True, "action": "restore", "id": rec["id"], "items": items}, js)
+                  "先 --list 看还能还原哪些。", js)
+        if failed:
+            _emit({"ok": False, "action": "restore", "id": rec["id"],
+                   "items": restored, "failed": failed, "leftover": leftover,
+                   "error": {"code": "restore_partial",
+                             "message": "部分还原失败 %d 项" % len(failed),
+                             "hint": "失败项仍在隔离区；先处理冲突再重试。"}}, js)
+            return 1
+        _emit({"ok": True, "action": "restore", "id": rec["id"], "items": restored}, js)
         return 0
 
     if args.purge or args.purge_older_than is not None:
         if args.purge:
-            recs = [r for r in _read_index() if r["id"] == args.purge]
+            wanted = set(args.purge)
+            recs = [r for r in _read_index() if r["id"] in wanted]
         else:
             cutoff = time.time() - args.purge_older_than * 86400
             recs = []
@@ -1000,6 +1387,13 @@ def main():
                   % ", ".join(r["id"] for r in recs), "先 --list 确认，再带 --yes 重跑。", js)
         total = {"id": ",".join(r["id"] for r in recs), "items": []}
         for r in recs:
+            if (r.get("protectedOrigin") or any(i.get("protectedOrigin")
+                                                for i in r.get("items", []))):
+                if not args.confirm_protected:
+                    _fail("protected_purge",
+                          "这条来自软保护目录，永久删除需要 --yes 和 --confirm-protected：%s"
+                          % r["id"],
+                          "先确认内容确实不要了，再加 --confirm-protected。", js)
             _rimraf(r["entry_dir"], [r.get("root")])
             _mark_gone(r["id"], "手动 --purge")
             total["items"].append({"orig": r["entry_dir"]})
@@ -1008,19 +1402,48 @@ def main():
         _emit({"ok": True, "action": "purge", "id": total["id"], "items": total["items"]}, js)
         return 0
 
-    if not args.paths:
+    if args.to not in ("trash", "bin"):
+        _fail("bad_to", "--to 只接受 trash 或 bin（还原时可写目录）：%s" % args.to,
+              "检查参数。", js)
+    if not args.paths and not args.glob:
         _fail("no_path", "没有给路径。", "用法：%s <路径> [--dry-run]" % _launch(), js)
 
-    plan, err = [], None
-    for raw in args.paths:
+    raw_targets = list(args.paths or [])
+    glob_errors = []
+    for pat in (args.glob or []):
+        matches = _expand_glob(pat)
+        if not matches:
+            glob_errors.append({"path": pat, "code": "glob_empty",
+                                "message": "glob 没有匹配到任何路径：%s" % pat,
+                                "hint": "检查模式；路径必须落在允许根内。"})
+        raw_targets.extend(matches)
+    seen_targets, uniq_targets = set(), []
+    for p in raw_targets:
+        k = _nc(os.path.abspath(p))
+        if k not in seen_targets:
+            seen_targets.add(k)
+            uniq_targets.append(p)
+    plan, errs = [], list(glob_errors)
+    for raw in uniq_targets:
         try:
-            kind, files, size = _check(raw, args)
-            plan.append(_iso(os.path.abspath(raw), kind, files, size))
+            kind, files, size, protected_origin = _check(raw, args)
+            item = _iso(os.path.abspath(raw), kind, files, size)
+            if protected_origin:
+                item["protectedOrigin"] = True
+            plan.append(item)
         except Refuse as e:
-            err = e
-            break
-    if err:
-        _fail(err.code, err.message, err.hint, js)
+            errs.append({"path": raw, "code": e.code, "message": e.message, "hint": e.hint})
+    if errs and not args.best_effort:
+        first = errs[0]
+        _emit({"ok": False, "results": _batch_results(plan, errs), "plan": plan, "errors": errs,
+               "error": {"code": first["code"], "message": first["message"],
+                         "hint": first.get("hint", "")}}, js)
+        return 2
+    if not plan:
+        if errs:
+            _emit({"ok": False, "results": [], "errors": errs, "error": errs[0]}, js)
+            return 2
+        _fail("no_path", "没有任何可处理的路径。", "用法：%s <路径> [--dry-run]" % _launch(), js)
 
     n_files = sum(i["files"] for i in plan)
     n_bytes = sum(i["bytes"] for i in plan)
@@ -1030,7 +1453,9 @@ def main():
               % _human(n_bytes), "改走默认隔离区（去掉 --to bin），它一定能还原。", js)
 
     if args.dry_run:
-        _emit({"ok": True, "action": "dry_run", "items": plan}, js)
+        _emit({"ok": True, "action": "dry_run", "items": plan,
+               "results": _batch_results(plan, errs),
+               "note": args.note or "", "skipped_errors": errs}, js)
         return 0
 
     if need_yes and not args.yes:
@@ -1047,12 +1472,49 @@ def main():
 
     try:
         if args.to == "bin":
+            drives = {_nc(_drive_root(i["orig"])) for i in plan}
+            if len(drives) > 1:
+                if not args.allow_cross_drive_bin:
+                    _fail("cross_drive_bin",
+                          "--to bin 的目标跨卷，可能被系统回收站部分处理：%s"
+                          % ", ".join(sorted(drives)),
+                          "分卷执行，或显式加 --allow-cross-drive-bin --yes。", js)
+                if not args.yes:
+                    _fail("need_yes", "跨卷进系统回收站需要 --yes 确认。",
+                          "确认后加 --yes 重跑。", js)
             done = _do_bin(plan)
-            _emit({"ok": True, "action": "bin", "items": done}, js)
+            _emit({"ok": True, "action": "bin", "items": done,
+                   "skipped_errors": errs}, js)
         else:
-            entry_id, root, moved = _do_trash(plan, args)
-            _emit({"ok": True, "action": "trash", "id": entry_id, "root": root,
-                   "items": moved}, js)
+            groups = {}
+            for it in plan:
+                groups.setdefault(_nc(_drive_root(it["orig"])), []).append(it)
+            entries = []
+            for _k, group in groups.items():
+                try:
+                    entry_id, root, moved = _do_trash(group, args)
+                except Refuse as e:
+                    if entries:
+                        _emit({"ok": False, "action": "trash", "entries": entries,
+                               "items": [m for e0 in entries for m in e0["items"]],
+                               "results": _batch_results(plan, errs, entries, moved_only=True,
+                                                          failure={"code": e.code, "message": e.message}),
+                               "error": {"code": e.code, "message": e.message, "hint": e.hint}},
+                              js)
+                        return 1
+                    raise
+                entries.append({"id": entry_id, "root": root, "items": moved})
+            if len(entries) == 1:
+                e0 = entries[0]
+                _emit({"ok": True, "action": "trash", "id": e0["id"], "root": e0["root"],
+                       "items": e0["items"], "entries": entries,
+                       "results": _batch_results(plan, errs, entries),
+                       "skipped_errors": errs}, js)
+            else:
+                _emit({"ok": True, "action": "trash", "entries": entries,
+                       "items": [m for e in entries for m in e["items"]],
+                       "results": _batch_results(plan, errs, entries),
+                       "skipped_errors": errs}, js)
     except Refuse as e:
         _fail(e.code, e.message, e.hint, js)
     return 0

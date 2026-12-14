@@ -1,87 +1,71 @@
 /**
  * safe-delete-guard — 在工具执行前拦下永久删除命令（Host 插件）
  *
- * 它解决的问题
- *   可逆删除工具只在"被调用"时生效；真正的事故常常是命令直接绕过它，
- *   例如用一层 cmd /c 清缓存，引号转义把参数塌成盘根，递归删掉整个盘。
- *   这里挂一个全局 tools.guard，在**执行前**看命令字符串：命中破坏性删除
- *   就拒绝，并在拒绝消息里给出可逆工具的替代命令。
- *
- * 拦截口径（宁严勿松，但每条都说明怎么放行）
- *   递归/整盘：rd /s、del /s、Remove-Item -Recurse、rm -r*、format、diskpart、
- *              Clear-RecycleBin、cipher /w、sdelete、shred、mkfs、shutil.rmtree、
- *              fs.rmSync、robocopy /MIR
- *   单点永久删除：del、erase、Remove-Item、rm、unlink、os.remove、git clean -f
- *   命令包装：cmd /c 一律拒（套一层，内容不可见）
- *   脚本文件：.cmd/.bat/.ps1 只允许跑"工具目录"里的，其余先看内容再说
- *   放行：命令里出现可逆工具（默认 safe-delete.py）、或带 -WhatIf（只看不删）
- *
- * 配置（cordis.patch.yml 的 config）
- *   reversibleCommand  string   可逆删除命令前缀，默认 'py.cmd dsh-tools\\safe-delete.py'
- *   allowScriptDirs    string[] 额外允许运行脚本的目录（绝对路径）
- *   blockFlatDeletes   boolean  单点删除是否也拦，默认 true
- *
- * 边界（README「已知的边界」有完整版）
- *   只看命令行字符串：脚本文件内容、生成出来的子表达式看不见。
+ * 2026-12-14 v1.2.11 重构（方案 G1-G7）：
+ *   - 放行逻辑按“命令位/执行位置”判断，不再按整串字符串包含
+ *   - safe-delete.py 只放行单条 standalone 调用；移除 -WhatIf 豁免
+ *   - 包装器展开内层再判；脚本一律读内容扫描；Move/Rename 可证明安全才放行
+ *   - 规则表外置到 rules/rules.json（核心默认规则仍随包）
  */
-
-import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 
 const SHELL_TOOLS = new Set([
-  'pwsh', 'bash', 'shell', 'powershell',
-  // 其它 harness / 客户端的同类工具名（2026-11-01 补：名字不认识时会 fail-open 放行，等于没装）
-  'ops_bash', 'terminal_send', 'terminal', 'run_shell', 'shell_exec', 'exec',
+  'pwsh', 'bash', 'shell', 'powershell', 'ops_bash', 'terminal_send', 'terminal',
+  'run_shell', 'shell_exec', 'exec',
 ]);
-// 代码执行类只匹配"强模式"（递归/整盘），避免把普通代码里的 remove 当删除命令
 const CODE_TOOLS = new Set(['run_code', 'node', 'python']);
 
-// 递归 / 整盘 / 抹除
 const RECURSIVE = [
-  { re: /\b(rd|rmdir)\s+\/s\b/i, label: 'rd /s（递归删目录）' },
-  { re: /\bdel\b[^\n]*?\s\/s\b/i, label: 'del /s（递归删文件）' },
-  { re: /\bremove-item\b[^\n]*?-recurse/i, label: 'Remove-Item -Recurse' },
-  { re: /\brm\s+-[a-z]*r/i, label: 'rm -r / -rf' },
-  { re: /\bformat\s+[a-z]:/i, label: 'format（格式化磁盘）' },
-  { re: /\bdiskpart\b/i, label: 'diskpart' },
-  { re: /\bclear-recyclebin\b/i, label: 'Clear-RecycleBin' },
-  { re: /\bcipher\s+\/w/i, label: 'cipher /w' },
-  { re: /\bsdelete\b/i, label: 'sdelete' },
-  { re: /\b(shred|mkfs)\b/i, label: 'shred / mkfs' },
-  { re: /\bshutil\.rmtree\b/i, label: 'shutil.rmtree' },
-  { re: /\b(rmSync|rmdirSync|unlinkSync)\b/i, label: 'Node fs.rmSync / rmdirSync' },
-  { re: /\brobocopy\b[^\n]*\/mir\b/i, label: 'robocopy /MIR（镜像会删多余文件）' }
+  { re: /\b(rd|rmdir)\s+\/s\b/i, label: 'rd /s（递归删目录）', ruleId: 'R001' },
+  { re: /\bdel\b[^\n]*?\s\/s\b/i, label: 'del /s（递归删文件）', ruleId: 'R002' },
+  { re: /\bremove-item\b[^\n]*?-recurse/i, label: 'Remove-Item -Recurse', ruleId: 'R003' },
+  { re: /\brm\s+-[a-z]*r/i, label: 'rm -r / -rf', ruleId: 'R004' },
+  { re: /\bformat\s+[a-z]:/i, label: 'format（格式化磁盘）', ruleId: 'R005' },
+  { re: /\bdiskpart\b/i, label: 'diskpart', ruleId: 'R006' },
+  { re: /\bclear-recyclebin\b/i, label: 'Clear-RecycleBin', ruleId: 'R007' },
+  { re: /\bcipher\s+\/w/i, label: 'cipher /w', ruleId: 'R008' },
+  { re: /\bsdelete\b/i, label: 'sdelete', ruleId: 'R009' },
+  { re: /\b(shred|mkfs)\b/i, label: 'shred / mkfs', ruleId: 'R010' },
+  { re: /\bshutil\.rmtree\b/i, label: 'shutil.rmtree', ruleId: 'R011' },
+  { re: /\b(rmSync|rmdirSync|unlinkSync)\b/i, label: 'Node fs.rmSync / rmdirSync', ruleId: 'R012' },
+  { re: /\brobocopy\b[^\n]*\/(?:mir|purge)\b/i, label: 'robocopy /MIR 或 /PURGE（镜像会删多余文件）', ruleId: 'R013' },
+  { re: /\bfind\b[^\n]*\s-delete\b/i, label: 'find -delete', ruleId: 'R014' },
+  { re: /\brsync\b[^\n]*--delete\b/i, label: 'rsync --delete', ruleId: 'R015' },
+  { re: /\bdd\b[^\n]*\bof=/i, label: 'dd of=', ruleId: 'R016' },
+  { re: /\btruncate\b/i, label: 'truncate', ruleId: 'R017' },
+  { re: /\bgit\s+(?:rm|reset\s+--hard)\b/i, label: 'git rm / git reset --hard', ruleId: 'R018' },
+  { re: /\bgit\s+checkout\s+--/i, label: 'git checkout --', ruleId: 'R019' },
+  { re: /(?:\[(?:System\.)?IO\.(?:Directory|File)\]\s*::\s*Delete\b|\bdeltree\b)/i, label: 'PowerShell .NET Directory/File.Delete 或 deltree', ruleId: 'R020' },
+  { re: /(?:^|[;|&\n]\s*)ri\s+\S/i, label: 'ri（Remove-Item 别名）', ruleId: 'R021' },
+  { re: /\b(?:clear-content|set-content\b[^\n]*-force)\b/i, label: 'Clear-Content / Set-Content -Force', ruleId: 'W001', severity: 'warn' },
+  { re: /\bremove-itemproperty\b/i, label: 'Remove-ItemProperty（仅记日志）', ruleId: 'W002', severity: 'warn' },
+  { re: /\bos\.rmdir\s*\(|\bos\.removedirs\s*\(/i, label: 'Python os.rmdir / os.removedirs', ruleId: 'R022' },
+  { re: /\bPath\([^)]*\)\.rmdir\s*\(/i, label: 'Python Path.rmdir', ruleId: 'R023' },
+  { re: /\b(?:fs\.promises\.rm|fs\.promises\.unlink|fs\.promises\.rmdir|fs\.rmdir|rimraf)\b/i, label: 'Node 异步 fs.rm/unlink/rmdir 或 rimraf', ruleId: 'R024' },
 ];
-
-// 单点永久删除（不进回收站）
 const FLAT = [
-  { re: /\b(del|erase)\b/i, label: 'del / erase' },
-  { re: /\bremove-item\b/i, label: 'Remove-Item' },
-  { re: /\brm\s+/i, label: 'rm' },
-  { re: /\bunlink\s+/i, label: 'unlink' },
-  { re: /\bos\.remove\(|\bos\.unlink\(/i, label: 'Python os.remove / os.unlink' },
-  { re: /\bgit\s+clean\s+-[a-z]*f/i, label: 'git clean -f' }
+  { re: /\b(del|erase)\b/i, label: 'del / erase', ruleId: 'F001' },
+  { re: /\b(?:rd|rmdir)\s+\S/i, label: 'rd / rmdir', ruleId: 'F007' },
+  { re: /\bremove-item\b/i, label: 'Remove-Item', ruleId: 'F002' },
+  { re: /\brm\s+/i, label: 'rm', ruleId: 'F003' },
+  { re: /\bunlink\s+/i, label: 'unlink', ruleId: 'F004' },
+  { re: /\bos\.remove\(|\bos\.unlink\(/i, label: 'Python os.remove / os.unlink', ruleId: 'F005' },
+  { re: /\bgit\s+clean\s+-[a-z]*f/i, label: 'git clean -f', ruleId: 'F006' },
 ];
-
-// 改名 / 移动：一律不许（2026-11-02 用户定：可以删除，但不能改名或移动）
 const MOVE = [
-  { re: /\bmove-item\b/i, label: 'Move-Item（移动/改名）' },
-  { re: /\brename-item\b/i, label: 'Rename-Item（改名）' },
-  { re: /\bmv\s+-|\bmv\s+\S+\s+\S+/i, label: 'mv（移动/改名）' },
-  { re: /\brobocopy\b[^\n]*?\/(?:mov|move)\b/i, label: 'robocopy /MOV' }
+  { re: /\bmove-item\b/i, label: 'Move-Item（移动/改名）', ruleId: 'M001' },
+  { re: /\brename-item\b/i, label: 'Rename-Item（改名）', ruleId: 'M002' },
+  { re: /\bmv\s+-|\bmv\s+\S+\s+\S+/i, label: 'mv（移动/改名）', ruleId: 'M003' },
+  { re: /\brobocopy\b[^\n]*?\/(?:mov|move)\b/i, label: 'robocopy /MOV', ruleId: 'M004' },
 ];
-
-// 写文件类工具：2026-11-02 起要管"临时件落在哪"
 const FS_WRITE_TOOLS = new Set(['write', 'edit', 'fs_write', 'fs_edit', 'apply_patch']);
-
-// 脚本类扩展名：2026-12-09 用户定「脚本固定放工作区、会话对应目录下」，
-// 写脚本不许丢在工作区根/文档/C盘临时目录/桌面上（散落的脚本正是误删事故的土壤）。
 const SCRIPT_EXT = /\.(py|ps1|cmd|bat|sh|js|mjs|cjs|vbs|rb|pl)$/i;
 
-// 允许放脚本的落点：会话临时目录、dsh-tools、dsh-plugins 项目、技能脚本目录，
-// 以及配置里的 allowScriptDirs（绝对路径）。
 function isScriptDropzone(p, extraDirs, workspaceRoot) {
   const norm = String(p).replace(/\//g, '\\').toLowerCase();
   const ws = String(workspaceRoot || 'D:\\Harness工作区').replace(/[\\/]+$/, '').toLowerCase() + '\\';
@@ -91,46 +75,26 @@ function isScriptDropzone(p, extraDirs, workspaceRoot) {
   if (norm.startsWith('.dsh\\skills\\') || norm.includes(ws + '.dsh\\skills\\')) return true;
   return (Array.isArray(extraDirs) ? extraDirs : []).some((d) => norm.startsWith(String(d) + '\\'));
 }
-
-// 看起来像临时件的名字
 const TEMP_LIKE = /^_|\.(log|tmp|bak|old|orig|swp)$|\.bak-/i;
-
-// 允许放临时件的落点：会话临时目录、dsh-tools 下的 _ 开头脚本
 function isTempDropzone(p) {
   const norm = String(p).replace(/\//g, '\\').toLowerCase();
   if (/\\会话\\[^\\]+\\临时\\/.test(norm)) return true;
   if (/\\dsh-tools\\[^\\]+$/.test(norm)) return true;
   return false;
 }
-
-// 命令包装：外面套一层 cmd，里面是什么看不见
-const CMD_C = /\bcmd(\.exe)?\s+\/c\b/i;
-
-// 允许运行脚本的"工具目录"特征（按路径段判断，不绑死某台机器的绝对路径）
-const TOOL_SEGMENTS = [
-  '\\dsh-tools\\', '\\dsh-plugins\\',
-  '\\.dsh\\skills\\', '\\.dsh\\workflows\\', '\\.dsh\\plugins\\', '\\.dsh\\bin\\'
-];
-
-// 已知的、内容可信的工具包装器（裸名即可运行）
-const TOOL_WRAPPERS = new Set([
-  'py.cmd', 'py.ps1', 'boot.cmd', 'cross_ocr.cmd', 'moss-transcribe.cmd',
-  'dsh-doctor.cmd', 'dsh-web.cmd', 'plugin.cmd', 'asar.cmd', 'fix-ports.cmd'
-]);
-
+const TOOL_SEGMENTS = ['\\dsh-tools\\', '\\dsh-plugins\\', '\\.dsh\\skills\\', '\\.dsh\\workflows\\', '\\.dsh\\plugins\\', '\\.dsh\\bin\\'];
+const TOOL_WRAPPERS = new Set(['py.cmd', 'py.ps1', 'boot.cmd', 'cross_ocr.cmd', 'moss-transcribe.cmd', 'dsh-doctor.cmd', 'dsh-web.cmd', 'plugin.cmd', 'asar.cmd', 'fix-ports.cmd']);
 const DEFAULT_REVERSIBLE = 'py.cmd dsh-tools\\safe-delete.py';
-
-// 包在 py.cmd / python 里跑的脚本：外层是可信工具，里面可能是任意代码。
-// 2026-12-09 事故复盘：rm_stray.py 用 glob+os.remove 删了 35 个文件——py.cmd 被白名单整段跳过，
-// 脚本内容从没被看过。现在：非工具目录的脚本要先读内容，含直接删除调用就拒。
 const WRAPPER_SCRIPT_TOOLS = new Set(['py.cmd', 'py.ps1', 'py', 'python', 'python.exe']);
 const PY_INTERPRETERS = new Set(['py', 'python', 'python.exe']);
-const SCRIPT_FILE_EXT = /\.(py|js|mjs|cjs)$/i;
+const SCRIPT_FILE_EXT = /\.(py|js|mjs|cjs|ps1|cmd|bat|sh)$/i;
+
+// 执行位代码内的直接删除调用（字符串字面量会先剥掉）
 const DELETE_IN_SOURCE = [
-  { re: /\bos\.remove\s*\(|\bos\.unlink\s*\(|\bshutil\.rmtree\b|\bPath\([^)]*\)\.unlink\s*\(/i, label: 'Python 直接删文件（os.remove / os.unlink / shutil.rmtree / Path.unlink）' },
-  { re: /\b(rmSync|rmdirSync|unlinkSync)\b|\bfs\.(unlink|rm)\s*\(/i, label: 'Node fs 直接删文件（fs.unlink / fs.rm / *Sync）' },
+  { re: /\bos\.(?:remove|unlink|rmdir|removedirs)\s*\(|\bshutil\.rmtree\b|\bPath\([^)]*\)\.(?:unlink|rmdir)\s*\(/i, label: 'Python 直接删文件/目录（os.remove/os.unlink/os.rmdir/shutil.rmtree/Path.unlink/rmdir）', ruleId: 'S001' },
+  { re: /\b(rmSync|rmdirSync|unlinkSync)\b|\bfs\.(?:unlink|rm|rmdir|promises\.(?:unlink|rm|rmdir))\s*\(|\brimraf\b/i, label: 'Node fs 直接删文件/目录（fs.unlink/rm/rmdir/promises/rimraf）', ruleId: 'S002' },
 ];
-const SAFE_HINT_IN_SOURCE = /safe-delete\.py|send2trash|--dry-run|--whatif|回收站/i;
+const SAFE_HINT_IN_SOURCE = /safe-delete\.py|send2trash|--dry-run|--whatif|回收站/i; // 仅保留导出兼容，不再参与整段豁免
 
 function logBlock(entry) {
   const line = JSON.stringify(entry) + '\n';
@@ -138,61 +102,38 @@ function logBlock(entry) {
   if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'dsh-safe-delete'));
   dirs.push(path.join(os.tmpdir(), 'dsh-safe-delete'));
   for (const dir of dirs) {
-    try {
-      mkdirSync(dir, { recursive: true });
-      appendFileSync(path.join(dir, 'guard.jsonl'), line, 'utf8');
-      return;
-    } catch {
-      /* 换下一个位置；审计失败不影响拦截 */
-    }
+    try { mkdirSync(dir, { recursive: true }); appendFileSync(path.join(dir, 'guard.jsonl'), line, 'utf8'); return; } catch { /* next */ }
   }
 }
-
 function makeDeny(reversible) {
   return function deny(hit, command, extra) {
     const shown = command.replace(/\s+/g, ' ').trim().slice(0, 300);
-    const lines = [
-      `【删除拦截】这条命令会永久删除文件，而且不进回收站：${hit.label}`,
-      `命令：${shown}`,
-      ''
-    ];
+    const lines = [`【删除拦截】这条命令会永久删除文件，而且不进回收站：${hit.label}`, `命令：${shown}`, ''];
     if (extra) lines.push(extra, '');
-    lines.push(
-      '删除一律走可逆工具，别直接删。改成：',
-      `  ${reversible} "<路径>" --dry-run   先看清单（展开后的绝对路径 + 文件数）`,
-      `  ${reversible} "<路径>"             回收进隔离区（可还原）`,
-      '真删（不可逆）才用 --purge <id> --yes。',
-      '只在预览不落地的话，PowerShell 命令加 -WhatIf 也能放行。'
-    );
+    lines.push('删除一律走可逆工具，一条命令就够（默认只进隔离区，可 --restore 还原）：', `  ${reversible} "<路径>"`, `  多个目标：${reversible} "<路径1>" "<路径2>"  或  ${reversible} --glob "<模式>"`, `  想先看清单再删：加 --dry-run。真删（不可逆）才用 --purge <id> --yes。`);
     return lines.join('\n');
   };
 }
 
-// 数据载荷的旗标：后面那个引号段落是"内容"，不是"命令"。
-// 2026-11-02 实测动机：一条 B 站回复里出现删除命令的字面量，被本插件误拦。
+// 数据载荷的旗标（含 -Pattern 等只读匹配参数）
 const DATA_FLAGS = new Set([
   '-body', '--body', '--message', '-m', '--comment', '--text', '--desc',
   '--description', '--prompt', '-d', '--data', '--data-binary', '--data-raw',
-  '--data-urlencode', '-f', '--field', '-h', '--header', '--title', '--subject'
+  '--data-urlencode', '-f', '--field', '-h', '--header', '--title', '--subject',
+  '-pattern', '-regex', '-simplematch', '-like', '-note', '--note',
 ]);
-
-// 执行载荷的旗标：后面那个引号段落**是**命令，必须扫。
-const EXEC_FLAGS = new Set([
-  '-c', '-command', '--command', '-lc', '-c:', '/c', '/k', '-encodedcommand'
-]);
-
-// here-string / 变量赋值：内容本体不当命令看（PowerShell @' .. '@、@\" .. \"@）
-const HERESTRING = /@['"]\n?[\s\S]*?\n?['"]@/g;
-
-// 只往屏幕/日志吐字、不执行东西的命令：它后面的引号段落都是说明文字
-const DATA_SINKS = new Set([
-  'echo', 'write-output', 'write-host', 'write-information', 'write-verbose',
-  'write-warning', 'print', 'printf', 'logger', 'msg'
-]);
+const EXEC_FLAGS = new Set(['-c', '-command', '--command', '-lc', '-c:', '/c', '/k', '-encodedcommand']);
+const HERESTRING = /@['"]\r?\n[\s\S]*?\r?\n['"]@/g;
+const DATA_SINKS = new Set(['echo', 'write-output', 'write-host', 'write-information', 'write-verbose', 'write-warning', 'print', 'printf', 'logger', 'msg']);
 
 function stripDataPayloads(text) {
   if (!text) return '';
-  let src = text.replace(HERESTRING, ' ');
+  // 只有不流向下游执行器的 here-string 才剥成数据；`@'...'@ | python -` 必须保留内容
+  let src = text.replace(HERESTRING, (m, offset, full) => {
+    const rest = full.slice(offset + m.length);
+    if (/^\s*\|\s*(?:py(?:\.cmd)?|python(?:\.exe)?|node(?:\.exe)?|pwsh|powershell|cmd(?:\.exe)?|bash|sh|wsl)\b/i.test(rest)) return m;
+    return ' ';
+  });
   let out = '';
   let i = 0;
   let lastFlag = '';
@@ -203,32 +144,21 @@ function stripDataPayloads(text) {
       let j = i + 1;
       let buf = '';
       while (j < src.length) {
-        // 反斜杠转义：JSON 里的 \" 是内容，不能当引号闭合
         if (src[j] === '\\' && j + 1 < src.length) { buf += src[j] + src[j + 1]; j += 2; continue; }
         if (src[j] === '`' && quote === '"') { buf += src[j + 1] ?? ''; j += 2; continue; }
         if (src[j] === quote) {
-          // PowerShell 的 '' 转义
           if (quote === "'" && src[j + 1] === "'") { buf += "'"; j += 2; continue; }
           break;
         }
-        buf += src[j];
-        j += 1;
+        buf += src[j]; j += 1;
       }
       const isData = (DATA_FLAGS.has(lastFlag) || DATA_SINKS.has(lastFlag)) && !EXEC_FLAGS.has(lastFlag);
-      // 数据段落用占位符替换，保留长度感但不带命令词
-      out += isData ? ' <data> ' : (' ' + buf + ' ');
-      i = j + 1;
-      lastFlag = '';
-      continue;
+      out += isData ? ' [data] ' : (' ' + quote + buf + quote + ' ');
+      i = j + 1; lastFlag = ''; continue;
     }
     if (/\s/.test(ch)) { out += ch; i += 1; continue; }
-    // 读一个裸 token 作为"可能是旗标"
-    let k = i;
-    let tok = '';
-    while (k < src.length && !/\s/.test(src[k]) && src[k] !== '"' && src[k] !== "'") {
-      tok += src[k];
-      k += 1;
-    }
+    let k = i; let tok = '';
+    while (k < src.length && !/\s/.test(src[k]) && src[k] !== '"' && src[k] !== "'") { tok += src[k]; k += 1; }
     out += tok;
     lastFlag = tok.toLowerCase().replace(/^&\s*/, '');
     i = k;
@@ -238,20 +168,15 @@ function stripDataPayloads(text) {
 
 function normalizeScriptPath(p) {
   let s = String(p).trim();
-  // MSYS / Git-Bash 风格：/c/Users/x → c:/Users/x
   const msys = s.match(/^\/([a-zA-Z])\/(.*)$/);
   if (msys) s = msys[1] + ':/' + msys[2];
-  // UNC（\\server\share）先保住前缀，否则下面的斜杠折叠会把它压坏
   const unc = /^\\\\/.test(s);
   if (!unc) s = s.replace(/\//g, '\\');
   s = s.replace(/\\{2,}/g, '\\');
   if (unc) s = '\\\\' + s.replace(/^\\+/, '');
   return s.toLowerCase();
 }
-
 function cdBases(text) {
-  // 2026-12-09 三次修：pwsh 里常用 `cd '<目录>'; py.cmd '相对脚本'`，没有 workdir 参数时
-  // 只靠 path.resolve 会落到客户端进程 CWD，找不到脚本 → 静默放行。这里把 cd 目标也当解析基准。
   const out = [];
   const re = /(?:^|[;&|]\s*)(?:cd|pushd|set-location)\s+(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))/gi;
   let m;
@@ -261,16 +186,12 @@ function cdBases(text) {
   }
   return out;
 }
-
 function resolveScriptPath(tok, workdir, bases) {
-  // 返回候选绝对路径（小写、统一斜杠）。workdir 没给时依次尝试 cd 基准与进程 CWD——
-  // 2026-12-09 二次修：pwsh 里用 `cd ...;` 而不是 workdir 参数时，相对路径曾解析失败被误拒。
   const raw = String(tok).trim();
   const rel = raw.replace(/^\.?[\\/]/, '');
   const out = [];
-  if (/^[a-z]:[\\/]/i.test(raw) || /^\\\\/.test(raw)) {
-    out.push(normalizeScriptPath(raw));
-  } else {
+  if (/^[a-z]:[\\/]/i.test(raw) || /^\\\\/.test(raw)) out.push(normalizeScriptPath(raw));
+  else {
     const wd = String(workdir || '').replace(/[\\/]+$/, '');
     if (wd) out.push(normalizeScriptPath(wd + '\\' + rel));
     for (const b of Array.isArray(bases) ? bases : []) {
@@ -280,12 +201,19 @@ function resolveScriptPath(tok, workdir, bases) {
       try { out.push(normalizeScriptPath(path.resolve(base, rel))); } catch { /* ignore */ }
     }
     try { out.push(normalizeScriptPath(path.resolve(raw))); } catch { /* ignore */ }
+    if (!/[\\/]/.test(raw)) {
+      for (const dir of String(process.env.PATH || '').split(';')) {
+        if (!dir.trim()) continue;
+        try {
+          const cand = normalizeScriptPath(path.join(dir.trim(), raw));
+          if (existsSync(cand)) out.push(cand);
+        } catch { /* ignore */ }
+      }
+    }
   }
   return Array.from(new Set(out));
 }
-
 function insideAllowed(norms, extraDirs) {
-  // 2026-12-09 修：没有 workdir 时相对路径前面少一个 '\'，曾把 .\dsh-tools\backup-core.cmd 误判成外部脚本
   const list = Array.isArray(norms) ? norms : [norms];
   return list.some((norm) => {
     const probe = '\\' + norm.replace(/^\\+/, '');
@@ -294,60 +222,440 @@ function insideAllowed(norms, extraDirs) {
   });
 }
 
-function wrappedScriptViolation(text, workdir, extraDirs) {
-  const bases = cdBases(text);
-  for (const seg of text.split(/[\n;|&]+/)) {
-    const toks = seg.trim().split(/[\s"'`]+/).filter(Boolean);
-    for (let i = 0; i < toks.length; i++) {
-      const low = toks[i].toLowerCase().replace(/^.*[\\/]/, '');
-      const prev = i > 0 ? toks[i - 1].toLowerCase().replace(/^.*[\\/]/, '') : '';
-      let script = '';
-      if (WRAPPER_SCRIPT_TOOLS.has(low)) {
-        for (let j = i + 1; j < toks.length; j++) {
-          if (SCRIPT_FILE_EXT.test(toks[j])) { script = toks[j]; break; }
+// ---- 词法工具 ---------------------------------------------------------------
+function tokenize(text) {
+  const out = []; let cur = ''; let quote = '';
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) { quote = ''; continue; }
+      if (ch === '\\' && quote === '"' && i + 1 < s.length) {
+        const nxt = s[i + 1];
+        if (nxt === '"' || nxt === '\\' || nxt === '$' || nxt === '`') { cur += nxt; i++; continue; }
+        cur += ch; continue;
+      }
+      if (ch === '`' && quote === '"' && i + 1 < s.length) { cur += s[++i]; continue; }
+      cur += ch; continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) { if (cur) { out.push(cur); cur = ''; } continue; }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+function splitTopLevel(text) {
+  const out = []; let cur = ''; let q = ''; let depth = 0;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) { cur += ch; if (ch === q) q = ''; else if (ch === '\\' && q === '"' && i + 1 < s.length) cur += s[++i]; continue; }
+    if (ch === '"' || ch === "'") { q = ch; cur += ch; continue; }
+    if (ch === '(') { depth++; cur += ch; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (depth === 0 && (ch === ';' || ch === '\n' || ch === '|' || ch === '&')) { if (cur.trim()) out.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+function hasTopLevelOp(text) {
+  let q = ''; let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === q) q = ''; else if (ch === '\\' && q === '"' && i + 1 < text.length) i++; continue; }
+    if (ch === '"' || ch === "'") { q = ch; continue; }
+    if (ch === '(') { depth++; continue; }
+    if (ch === ')') { depth = Math.max(0, depth - 1); continue; }
+    if (depth > 0) continue;
+    if (';|&<>`'.includes(ch)) return true;
+    if (ch === '$' && text[i + 1] === '(') return true;
+  }
+  return false;
+}
+
+function stripStringLiterals(code) {
+  let out = ''; let i = 0;
+  const s = String(code || '');
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '#' && s[i + 1] !== '>') { // 注释到行尾（不处理 PowerShell 块注释的极端形态）
+      while (i < s.length && s[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '/') { while (i < s.length && s[i] !== '\n') i++; continue; }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch; let triple = false;
+      if (s[i + 1] === q && s[i + 2] === q) { triple = true; i += 3; } else i += 1;
+      const prefix = out.slice(-2).toLowerCase();
+      const isF = q !== '`' && prefix.endsWith('f') || prefix.endsWith('rf') || prefix.endsWith('fr');
+      const keepExpr = (q === '`') || isF || (q === '"' && s.includes('$('));
+      while (i < s.length) {
+        if (s[i] === '\\' && i + 1 < s.length) { i += 2; continue; }
+        if (triple && s[i] === q && s[i + 1] === q && s[i + 2] === q) { i += 3; break; }
+        if (!triple && s[i] === q) { i += 1; break; }
+        if (keepExpr && ((q === '`' && s[i] === '$' && s[i + 1] === '{') || (isF && s[i] === '{') || (q === '"' && s[i] === '$' && s[i + 1] === '('))) {
+          const start = i + (q === '`' || isF ? 1 : 2); let depth = 1; let j = start;
+          while (j < s.length && depth > 0) { if (s[j] === '{' || s[j] === '(') depth++; else if (s[j] === '}' || s[j] === ')') depth--; j++; }
+          out += ' ' + stripStringLiterals(s.slice(start, Math.max(start, j - 1))) + ' ';
+          i = j; continue;
         }
-      } else if (SCRIPT_FILE_EXT.test(low) && (i === 0 || PY_INTERPRETERS.has(prev))) {
-        script = toks[i];
+        i++;
       }
-      if (!script) continue;
-      const cands = resolveScriptPath(script, workdir, bases);
-      if (insideAllowed(cands, extraDirs)) continue; // 工具目录里的脚本按旧约定信任（它们自己走 safe-delete）
-      let found = '';
-      for (const c of cands) {
-        try { if (statSync(c).isFile()) { found = c; break; } } catch { /* try next */ }
-      }
-      if (!found) continue; // 找不到就别拦：命令自己会报"文件不存在"，不制造假阳性
-      const st = statSync(found);
-      if (st.size > 2 * 1024 * 1024) return { script, reason: '脚本太大，执行前读不全' };
-      let src = '';
-      try { src = readFileSync(found, 'utf8'); } catch { src = ''; }
-      if (SAFE_HINT_IN_SOURCE.test(src)) continue;
-      const hit = DELETE_IN_SOURCE.find((p) => p.re.test(src));
-      if (hit) return { script, reason: hit.label };
+      out += ' ';
+      continue;
+    }
+    out += ch; i++;
+  }
+  return out;
+}
+function extractInlineCodes(text) {
+  const codes = [];
+  const re = /\b(?:py\.cmd|py\.ps1|python(?:\.exe)?|py|node(?:\.exe)?)\b[^\n|;&]{0,120}?\s-(c|e)\s+(?:"([^"]*)"|'([^']*)'|([^\s;|&]+))/gi;
+  let m;
+  while ((m = re.exec(text))) codes.push({ lang: /node/i.test(m[0]) ? 'node' : 'python', code: m[2] ?? m[3] ?? m[4] ?? '' });
+  return codes;
+}
+function findDynamicExec(code) {
+  const dyn = /\b(?:exec|eval|compile|__import__|getattr|importlib|globals|locals|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput))\s*\(/i;
+  return dyn.exec(code);
+}
+function checkExecutedCode(code, label) {
+  const stripped = stripStringLiterals(code);
+  const hit = DELETE_IN_SOURCE.find((p) => p.re.test(stripped));
+  if (hit) return { label: hit.label, reason: hit.label, ruleId: hit.ruleId };
+  const dyn = findDynamicExec(stripped);
+  if (dyn) return { label: '执行位动态执行原语：' + dyn[0].trim(), reason: '动态执行原语', ruleId: 'S003' };
+  return null;
+}
+function findHereStringExecs(text) {
+  const out = []; const re = /@['"]\r?\n[\s\S]*?\r?\n['"]@/g; let m;
+  while ((m = re.exec(text))) {
+    const rest = text.slice(m.index + m[0].length);
+    if (/^\s*\|\s*(?:py|python|node|pwsh|powershell|cmd|bash|sh|wsl)\b/i.test(rest)) out.push(m[0]);
+  }
+  return out;
+}
+
+function hasUnclosedQuote(text) {
+  const s = String(text || '');
+  let q = '';
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === q) q = '';
+      else if (ch === '\\' && q === '"' && i + 1 < s.length) i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+  }
+  return !!q;
+}
+function safeDeleteToolPaths(workspaceRoot) {
+  const roots = [workspaceRoot || 'D:\\Harness工作区', process.env.SAFE_DELETE_HOME || '', process.cwd()].filter(Boolean);
+  const out = [];
+  for (const r of roots) {
+    const p = normalizeScriptPath(path.join(String(r), 'dsh-tools', 'safe-delete.py'));
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+function isSafeDeleteToolPath(p, workspaceRoot) {
+  return safeDeleteToolPaths(workspaceRoot).includes(normalizeScriptPath(p));
+}
+function isStandaloneSafeDelete(text, workdir, workspaceRoot) {
+  const s = String(text || '').trim();
+  if (s.includes('&&') || s.includes('||')) return false;
+  if (hasUnclosedQuote(s)) return false;
+  const segs = splitTopLevel(s);
+  if (segs.length === 0 || segs.length > 2) return false;
+  let final = segs[segs.length - 1];
+  if (segs.length === 2 && !/^(?:cd|set-location|pushd)\b/i.test(segs[0])) return false;
+  if (hasTopLevelOp(final)) return false;
+  if (segs.length === 2 && hasTopLevelOp(segs[0])) return false;
+  const toks = tokenize(final);
+  if (toks.length < 2) return false;
+  const base = (p) => String(p).replace(/\\/g, '/').split('/').pop().toLowerCase();
+  let scriptTok = '';
+  if (base(toks[0]) === 'safe-delete.py') scriptTok = toks[0];
+  else if (WRAPPER_SCRIPT_TOOLS.has(base(toks[0]))) {
+    for (let i = 1; i < toks.length; i++) { if (/\.py$/i.test(toks[i])) { scriptTok = toks[i]; break; } if (!toks[i].startsWith('-')) break; }
+  }
+  if (!scriptTok) return false;
+  const cands = resolveScriptPath(scriptTok, workdir, segs.length === 2 ? cdBases(segs[0]) : []);
+  return cands.some((c) => isSafeDeleteToolPath(c, workspaceRoot));
+}
+function unsafeGitRestore(text) {
+  const re = /\bgit\s+restore\b[^\n;|&]*/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    const seg = m[0];
+    const staged = /(?:^|\s)(?:--staged|-S)(?=\s|$)/.test(seg);
+    const worktree = /(?:^|\s)(?:--worktree|-W)(?=\s|$)/.test(seg);
+    if (!staged || worktree) return true;
+  }
+  return false;
+}
+function realPathLoose(p) {
+  try { return normalizeScriptPath(realpathSync(p)); } catch { try { return normalizeScriptPath(path.resolve(p)); } catch { return normalizeScriptPath(p); } }
+}
+function pathIsReparse(p) {
+  try { const st = lstatSync(p); return st.isSymbolicLink(); } catch { return false; }
+}
+function isProtectedPath(p) {
+  const n = '\\' + normalizeScriptPath(p).replace(/^\\+/, '');
+  return /\\(?:windows|program files|program files \(x86\)|programdata|system volume information|recovery|boot|\$recycle\.bin|perflogs)\\/i.test(n)
+    || /\\\.dsh\\(?:rules|storages)\\/i.test(n)
+    || /\\dsh-plugins\\safe-delete-guard\\/i.test(n)
+    || /\\dsh-tools\\/i.test(n)
+    || /\\(?:文档|知识库|memory|_回收站)(?:\\|$)/i.test(n)
+    || /\\dsh-tools\\safe-delete\.py$/i.test(n);
+}
+function allowedMoveRoots(workspaceRoot, extraDirs) {
+  return [workspaceRoot, os.tmpdir(), process.env.TEMP || ''].filter(Boolean).map((x) => normalizeScriptPath(x).replace(/[\\/]+$/, '')).concat((extraDirs || []).map((x) => normalizeScriptPath(x).replace(/[\\/]+$/, '')));
+}
+function isSafeMove(segment, workdir, extraDirs, workspaceRoot) {
+  const toks = tokenize(segment);
+  if (!toks.length) return { ok: false, label: 'Move/Rename' };
+  const head = toks[0].toLowerCase();
+  const isMove = head === 'move-item'; const isRename = head === 'rename-item';
+  if (!isMove && !isRename) return { ok: false, label: 'Move/Rename' };
+  const lower = toks.map((t) => t.toLowerCase());
+  if (lower.some((t) => t === '-force' || t === '-recurse' || t.includes('*') || t.includes('?') || t.includes('$'))) {
+    return { ok: false, label: isMove ? 'Move-Item（含 -Force/-Recurse/通配/变量）' : 'Rename-Item（含通配/变量）' };
+  }
+  let src = ''; let dst = '';
+  const vals = [];
+  for (let i = 1; i < toks.length; i++) {
+    const t = lower[i];
+    if (t === '-path' || t === '-literalpath') { src = toks[++i] || ''; continue; }
+    if (t === '-destination' || t === '-newname') { dst = toks[++i] || ''; continue; }
+    if (!t.startsWith('-')) vals.push(toks[i]);
+  }
+  if (!src && vals.length) src = vals.shift();
+  if (!dst && vals.length) dst = vals.shift();
+  if (!src || !dst || vals.length) return { ok: false, label: 'Move/Rename（参数不是简单静态路径）' };
+  if (isRename && /[\\/]/.test(dst)) return { ok: false, label: 'Rename-Item（NewName 含路径分隔符）' };
+  const bases = cdBases(segment);
+  const srcCands = resolveScriptPath(src, workdir, bases);
+  const srcNorm = srcCands.find((c) => { try { return existsSync(c); } catch { return false; } }) || srcCands[0] || '';
+  let dstRaw = dst;
+  if (isRename) dstRaw = path.join(path.dirname(srcNorm), dst);
+  const dstCands = resolveScriptPath(dstRaw, workdir, bases);
+  const dstNorm = dstCands[0] || '';
+  if (!srcNorm || !dstNorm) return { ok: false, label: 'Move/Rename（无法解析目标）' };
+  if (pathIsReparse(srcNorm) || existsSync(dstNorm)) return { ok: false, label: 'Move/Rename（源是链接或目标已存在）' };
+  if (isProtectedPath(srcNorm) || isProtectedPath(dstNorm)) return { ok: false, label: 'Move/Rename（触碰受保护路径）' };
+  const roots = allowedMoveRoots(workspaceRoot, extraDirs);
+  const within = (p) => roots.some((r) => { const n = normalizeScriptPath(p); return n === r || n.startsWith(r + '\\'); });
+  if (!within(srcNorm) || !within(dstNorm)) return { ok: false, label: 'Move/Rename（不在允许根）' };
+  const srcParent = normalizeScriptPath(path.dirname(srcNorm));
+  const dstParent = normalizeScriptPath(path.dirname(dstNorm));
+  let srcReal = srcParent, dstReal = dstParent;
+  try { srcReal = realPathLoose(path.dirname(srcNorm)); } catch { /* keep lexical */ }
+  try { dstReal = realPathLoose(path.dirname(dstNorm)); } catch { /* keep lexical */ }
+  if (srcReal !== srcParent || dstReal !== dstParent) return { ok: false, label: 'Move/Rename（路径重解析）' };
+  return { ok: true };
+}
+
+function writeToolTarget(exec) {
+  const a = exec.arguments || {};
+  return String(a.file_path || a.path || '');
+}
+function loadTrustedScripts() {
+  try {
+    const home = process.env.DSH_HOME || path.join(process.env.USERPROFILE || '', '.dsh');
+    const p = path.join(home, 'safe-delete.json');
+    if (!existsSync(p)) return new Set();
+    const cfg = JSON.parse(readFileSync(p, 'utf8'));
+    const arr = Array.isArray(cfg.trustedScripts) ? cfg.trustedScripts : [];
+    return new Set(arr.map((x) => realPathLoose(String(x))));
+  } catch { return new Set(); }
+}
+function isTrustedScript(p, trusted = loadTrustedScripts(), workspaceRoot) {
+  if (isSafeDeleteToolPath(p, workspaceRoot)) return true;
+  const norm = normalizeScriptPath(p);
+  return trusted.has(realPathLoose(p)) || trusted.has(norm);
+}
+function scanScriptFile(cand, trusted, workspaceRoot) {
+  let found = '';
+  for (const c of cand) { try { if (statSync(c).isFile()) { found = c; break; } } catch { /* try */ } }
+  if (!found) return { reason: '脚本不存在或读不到，无法确认内容' };
+  if (isTrustedScript(found, trusted, workspaceRoot)) return null;
+  let st;
+  try { st = statSync(found); } catch { return { reason: '脚本 stat 失败' }; }
+  if (st.size > 2 * 1024 * 1024) return { reason: '脚本太大，执行前读不全' };
+  let src = '';
+  try { src = readFileSync(found, 'utf8'); } catch { return { reason: '脚本读不到' }; }
+  const stripped = stripStringLiterals(src);
+  const hit = DELETE_IN_SOURCE.find((p) => p.re.test(stripped));
+  if (hit) return { reason: hit.label, ruleId: hit.ruleId };
+  const execPrim = findDynamicExec(stripped);
+  if (execPrim) return { reason: '脚本内动态执行原语：' + execPrim[0].trim(), ruleId: 'S003' };
+  // 脚本里常见的 shell/cmd/PowerShell 删除动词也按内容规则拦（脚本只是文本，不会执行这些词）
+  const shellRules = RECURSIVE.concat(FLAT, MOVE).filter((r) => !r.severity || r.severity !== 'warn');
+  const sh = shellRules.find((r) => r.re.test(stripped));
+  if (sh) return { reason: sh.label, ruleId: sh.ruleId };
+  return null;
+}
+function scanScriptRefs(text, workdir, extraDirs, ctx) {
+  const trusted = ctx.trusted || loadTrustedScripts();
+  const bases = cdBases(text);
+  for (const seg of splitTopLevel(text)) {
+    const toks = tokenize(seg);
+    for (let i = 0; i < toks.length; i++) {
+      const raw = toks[i]; const base = raw.toLowerCase().replace(/^.*[\\/]/, ''); const prev = i > 0 ? toks[i - 1].toLowerCase().replace(/^.*[\\/]/, '') : '';
+      if (!SCRIPT_FILE_EXT.test(base) && !(i === 0 && /\.(?:cmd|bat|ps1|sh)$/i.test(base))) continue;
+      const isCmdPos = i === 0 || ['start', 'start-process', 'call', '-file', '-filepath', '-f', '.'].includes(prev) || WRAPPER_SCRIPT_TOOLS.has(prev) || PY_INTERPRETERS.has(prev) || prev === 'node' || prev === 'node.exe' || prev === 'bash' || prev === 'sh' || prev === 'pwsh' || prev === 'powershell';
+      if (!isCmdPos) continue;
+      if (base === 'safe-delete.py') continue;
+      const cands = resolveScriptPath(raw, workdir, bases);
+      if (TOOL_WRAPPERS.has(base) && (cands.length === 0 || cands.some((c) => insideAllowed([c], extraDirs)))) continue;
+      const v = scanScriptFile(cands, trusted, ctx.workspaceRoot);
+      if (v) return { script: raw, reason: v.reason, ruleId: v.ruleId };
     }
   }
   return null;
 }
+function wrappedScriptViolation(text, workdir, extraDirs, trusted = new Set(), workspaceRoot) {
+  const v = scanScriptRefs(text, workdir, extraDirs, { trusted, workspaceRoot });
+  return v ? { script: v.script, reason: v.reason, ruleId: v.ruleId } : null;
+}
+function scriptViolation(text, workdir, extraDirs, workspaceRoot) {
+  const v = scanScriptRefs(text, workdir, extraDirs, { trusted: loadTrustedScripts(), workspaceRoot });
+  return v ? v.script : null;
+}
 
-function scriptViolation(text, workdir, extraDirs) {  const CALL_WORDS = new Set(['start', 'call', '-file', '-f']);
-  // 只在"命令位"检查：每条命令的首 token，或 start/call/-File 后面那个。
-  // 否则 Set-Content 写一个 .ps1 也会被误判成执行它。
-  const bases = cdBases(text);
-  for (const seg of text.split(/[\n;|&]+/)) {
-    const toks = seg.trim().split(/[\s"'`]+/).filter(Boolean);
-    for (let i = 0; i < toks.length; i++) {
-      const low = toks[i].toLowerCase();
-      const prev = i > 0 ? toks[i - 1].toLowerCase() : '';
-      if (i !== 0 && !CALL_WORDS.has(prev)) continue;
-      if (!/\.(cmd|bat|ps1)$/.test(low)) continue;
-      const base = low.split(/[\\/]/).pop();
-      if (TOOL_WRAPPERS.has(base)) continue;
-      const norm = resolveScriptPath(toks[i], workdir, bases);
-      if (insideAllowed(norm, extraDirs)) continue;
-      return toks[i];
+// ---- 包装器展开 -------------------------------------------------------------
+function extractWrappers(segment) {
+  const toks = tokenize(segment);
+  if (!toks.length) return [];
+  const bases = toks.map((t) => {
+    const l = t.toLowerCase();
+    if (/^\/[a-z]$/.test(l) || l.startsWith('/?')) return l; // /c、/k 这类开关不能被当路径剥掉
+    return l.replace(/^.*[\\/]/, '');
+  });
+  const out = [];
+  const take = (start) => { const s = toks.slice(start).join(' '); return s.trim(); };
+  if (bases[0] === 'cmd' || bases[0] === 'cmd.exe') {
+    const idx = bases.findIndex((b, i) => b === '/c' || b === '/k');
+    if (idx >= 0) {
+      let inner = toks.slice(idx + 1).join(' ').replace(/\^([&|<>^])/g, '$1').replace(/^\s*"(.*)"\s*$/s, '$1');
+      out.push({ kind: 'cmd', label: 'cmd /c 或 /k', inner });
+    } else out.push({ kind: 'cmd', label: 'cmd（缺少 /c 或 /k）', inner: '' });
+  }
+  if (bases[0] === 'powershell' || bases[0] === 'powershell.exe' || bases[0] === 'pwsh' || bases[0] === 'pwsh.exe') {
+    const eidx = bases.findIndex((b) => b === '-encodedcommand' || b === '-enc');
+    const cidx = bases.findIndex((b) => b === '-command' || b === '-c' || b === '-cmd');
+    if (eidx >= 0) {
+      try { const dec = Buffer.from(toks[eidx + 1] || '', 'base64').toString('utf16le'); out.push({ kind: 'powershell', label: 'powershell -EncodedCommand', inner: dec }); }
+      catch { out.push({ kind: 'powershell', label: 'powershell -EncodedCommand 解码失败', inner: '', parseFailed: true }); }
+    } else if (cidx >= 0) out.push({ kind: 'powershell', label: 'powershell -Command', inner: take(cidx + 1) });
+  }
+  if (['bash', 'bash.exe', 'sh', 'sh.exe', 'zsh', 'zsh.exe'].includes(bases[0])) {
+    const idx = bases.findIndex((b) => b === '-c');
+    if (idx >= 0) out.push({ kind: 'bash', label: bases[0] + ' -c', inner: toks[idx + 1] || take(idx + 2) });
+  }
+  // git bash -c "..." / bash.exe -c 路径内形态
+  const gi = (bases[0] === 'git' && bases[1] === 'bash') ? 1 : -1;
+  if (gi >= 0) { const bi = bases.findIndex((b) => b === 'bash' || b === 'bash.exe' || b === 'sh'); if (bi >= 0) { const ci = bases.findIndex((b) => b === '-c'); if (ci >= 0) out.push({ kind: 'bash', label: 'git bash -c', inner: toks[ci + 1] || take(ci + 2) }); } }
+  if (bases[0] === 'wsl' || bases[0] === 'wsl.exe') {
+    let i = 1;
+    while (i < toks.length) {
+      const b = bases[i];
+      if (['-d', '--distribution', '-u', '--user', '--cd', '--shell-type'].includes(b)) { i += 2; continue; }
+      if (b === '-e' || b === '--exec' || b === '--') { i += 1; break; }
+      if (b.startsWith('-')) { i += 1; continue; }
+      break;
+    }
+    out.push({ kind: 'wsl', label: 'wsl 执行位', inner: take(i) });
+  }
+  return out;
+}
+
+// ---- 主分析函数 -------------------------------------------------------------
+function analyzeCommand(command, options) {
+  const { workdir, extraDirs, workspaceRoot, depth = 0, blockInline = true, scanWrapped = true, trusted = loadTrustedScripts(), blockFlat = true, reversible = DEFAULT_REVERSIBLE } = options;
+  if (depth > 2) return { deny: true, label: '包装器嵌套超过 2 层', ruleId: 'P001' };
+  if (isStandaloneSafeDelete(command, workdir, workspaceRoot)) return null;
+  if (/\bsafe-delete\.py\b/i.test(command) && hasUnclosedQuote(command)) return { deny: true, label: 'safe-delete.py 命令引号不闭合', ruleId: 'P003' };
+  const cmdOnly = stripDataPayloads(command);
+  // here-string 流向下游执行器：把内容当执行代码
+  for (const hs of findHereStringExecs(command)) {
+    const body = hs.replace(/^@['"]\r?\n/, '').replace(/\r?\n['"]@$/, '');
+    const v = checkExecutedCode(body, 'here-string');
+    if (v) return { deny: true, ...v };
+  }
+  // 执行代码（内联 -c/-e）
+  if (blockInline) {
+    for (const x of extractInlineCodes(cmdOnly)) {
+      const v = checkExecutedCode(x.code, x.lang);
+      if (v) return { deny: true, ...v };
     }
   }
+  // 包装器递归
+  let residual = cmdOnly;
+  const wrappers = splitTopLevel(cmdOnly).flatMap((seg) => extractWrappers(seg).map((w) => ({ ...w, segment: seg })));
+  if (wrappers.length) {
+    for (const w of wrappers) {
+      residual = residual.replace(w.segment, ' ');
+      if (w.parseFailed || !w.inner) return { deny: true, label: w.label + '解析失败', ruleId: 'P002', extra: '包装器写清楚要执行的命令，或直接写命令。' };
+      const inner = analyzeCommand(w.inner, { ...options, depth: depth + 1 });
+      if (inner) return inner;
+    }
+  }
+  if (residual.trim() || wrappers.length === 0) {
+    if (scanWrapped) {
+      const sv = scanScriptRefs(residual || cmdOnly, workdir, extraDirs, { trusted, workspaceRoot });
+      if (sv) return { deny: true, label: '脚本内容命中删除规则：' + (sv.script || ''), reason: sv.reason, ruleId: sv.ruleId || 'S000', extra: '脚本内容命中「' + sv.reason + '」。先 read 它；要删就走可逆工具，或把它列进 safe-delete.json 的 trustedScripts。' };
+    }
+  }
+  // Move / Rename
+  for (const seg of splitTopLevel(cmdOnly)) {
+    if (/\b(?:move-item|rename-item)\b/i.test(seg)) {
+      const mv = isSafeMove(seg, workdir, extraDirs, workspaceRoot);
+      if (!mv.ok) return { deny: true, label: mv.label || 'Move/Rename 未通过静态安全检查', ruleId: 'M000', extra: '只放行同允许根、目标不存在、无 -Force/-Recurse、静态路径的 Move-Item/Rename-Item；改名/移动不能当删除用。' };
+      residual = residual.replace(seg, ' ');
+    } else if (/\b(?:mv\s|robocopy\b[^\n]*\/(?:mov|move))\b/i.test(seg)) {
+      return { deny: true, label: 'mv / robocopy /MOV 一律拦', ruleId: 'M004', extra: '改名/移动只允许静态可证明安全的 Move-Item/Rename-Item；其余用 safe-delete。' };
+    }
+  }
+  const text = (residual || cmdOnly).replace(/\s+/g, ' ');
+  const isShell = options.toolName && (SHELL_TOOLS.has(options.toolName) || /(shell|bash|zsh|terminal|cmd|exec)/i.test(options.toolName));
+  const list = isShell ? RECURSIVE.concat(blockFlat ? FLAT : []) : RECURSIVE;
+  const all = list.concat(extraRulesLoaded());
+  if (unsafeGitRestore(text)) return { deny: true, label: 'git restore（会覆盖工作区文件）', ruleId: 'R019' };
+  // warn 级规则先记录后继续
+  const warns = all.filter((r) => r.severity === 'warn').filter((r) => r.re.test(text));
+  const hits = all.filter((r) => !r.severity || r.severity !== 'warn').filter((r) => r.re.test(text));
+  if (hits.length) { const h = hits[0]; return { deny: true, label: h.label, ruleId: h.ruleId || h.label }; }
+  if (warns.length) return { warn: true, label: warns[0].label, ruleId: warns[0].ruleId || warns[0].label, severity: 'warn' };
   return null;
+}
+let EXTRA_RULES = null;
+function extraRulesLoaded() {
+  if (EXTRA_RULES) return EXTRA_RULES;
+  EXTRA_RULES = [];
+  try {
+    const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'rules');
+    if (existsSync(dir)) {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        let arr;
+        try { arr = JSON.parse(readFileSync(path.join(dir, f), 'utf8')); } catch { continue; }
+        if (!Array.isArray(arr)) continue;
+        for (const r of arr) {
+          if (!r || typeof r.pattern !== 'string' || !r.pattern) continue;
+          try {
+            const flags = String(r.flags || 'i').replace(/[gy]/g, '');
+            EXTRA_RULES.push({ re: new RegExp(r.pattern, flags), label: r.label || r.ruleId || r.pattern, ruleId: r.ruleId || 'X000', severity: r.severity || 'block' });
+          } catch { /* 单条坏规则跳过，不影响内置规则 */ }
+        }
+      }
+    }
+  } catch { /* 规则目录不可读不影响内置规则 */ }
+  return EXTRA_RULES;
 }
 
 export const name = 'safe-delete-guard';
@@ -355,171 +663,45 @@ export const inject = ['tools', 'webServer'];
 
 export function apply(ctx, config = {}) {
   try { installRoutes(ctx); } catch (e) { console.error('[safe-delete-guard] routes:', e); }
-  const reversible = typeof config.reversibleCommand === 'string' && config.reversibleCommand.trim()
-    ? config.reversibleCommand.trim()
-    : DEFAULT_REVERSIBLE;
-  const extraDirs = Array.isArray(config.allowScriptDirs)
-    ? config.allowScriptDirs
-        .filter((d) => typeof d === 'string' && d.trim())
-        .map((d) => d.trim().toLowerCase().replace(/[\\/]+$/, ''))
-    : [];
+  const reversible = typeof config.reversibleCommand === 'string' && config.reversibleCommand.trim() ? config.reversibleCommand.trim() : DEFAULT_REVERSIBLE;
+  const extraDirs = Array.isArray(config.allowScriptDirs) ? config.allowScriptDirs.filter((d) => typeof d === 'string' && d.trim()).map((d) => d.trim().toLowerCase().replace(/[\\/]+$/, '')) : [];
   const blockFlat = config.blockFlatDeletes !== false;
-  const workspaceRoot = typeof config.workspaceRoot === 'string' && config.workspaceRoot.trim()
-    ? config.workspaceRoot.trim()
-    : 'D:\\Harness工作区';
+  const workspaceRoot = typeof config.workspaceRoot === 'string' && config.workspaceRoot.trim() ? config.workspaceRoot.trim() : 'D:\\Harness工作区';
   const deny = makeDeny(reversible);
 
   ctx.tools.guard((exec) => {
-    // 写文件类工具：临时件只许落在会话临时目录 / dsh-tools（2026-11-02 用户定）
     if (FS_WRITE_TOOLS.has(String(exec.name || ''))) {
-      const target = String((exec.arguments && (exec.arguments.file_path || exec.arguments.path)) || '');
+      const target = writeToolTarget(exec);
       if (target && TEMP_LIKE.test(path.basename(target)) && !isTempDropzone(target)) {
-        logBlock({
-          at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-          rule: '临时件落点', command: target.slice(0, 2000),
-        });
-        return [
-          '【临时件落点】这个名字像一次性文件，不许写在这里：',
-          '  ' + target,
-          '',
-          '临时件只写两个地方：',
-          '  1) 会话临时目录：py.cmd dsh-tools\\session-dir.py --print 取 <会话目录>\\临时\\',
-          '  2) dsh-tools 下 _ 开头的一次性脚本',
-          '工作区根目录和 .dsh 下都不落临时件——.dsh 那块删不掉，进去就是死垃圾。',
-        ].join('\n');
+        logBlock({ at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '', rule: '临时件落点', ruleId: 'T001', severity: 'block', blockId: randomUUID(), command: target.slice(0, 2000) });
+        return ['【临时件落点】这个名字像一次性文件，不许写在这里：', '  ' + target, '', '临时件只写两个地方：', '  1) 会话临时目录：py.cmd dsh-tools\\session-dir.py --print 取 <会话目录>\\临时\\', '  2) dsh-tools 下（临时件样式的单层文件）', '工作区根目录和 .dsh 下都不落临时件——.dsh 那块删不掉，进去就是死垃圾。'].join('\n');
       }
       if (target && SCRIPT_EXT.test(target) && !isScriptDropzone(target, extraDirs, workspaceRoot)) {
-        logBlock({
-          at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-          rule: '脚本落点', command: target.slice(0, 2000),
-        });
-        return [
-          '【脚本落点】脚本不许丢在这里：',
-          '  ' + target,
-          '',
-          '脚本固定放两个地方（2026-12-09 用户定）：',
-          '  1) 会话目录下：<会话目录>\\临时\\（一次性脚本）',
-          '  2) dsh-tools\\（长期工具，写完过 check-script.py）',
-          '工作区根、文档\\、C 盘临时目录、其它盘都不放——散落的脚本正是误删事故的土壤。',
-        ].join('\n');
+        logBlock({ at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '', rule: '脚本落点', ruleId: 'T002', severity: 'block', blockId: randomUUID(), command: target.slice(0, 2000) });
+        return ['【脚本落点】脚本不许丢在这里：', '  ' + target, '', '脚本固定放两个地方（2026-12-09 用户定）：', '  1) 会话目录下：<会话目录>\\临时\\（一次性脚本）', '  2) dsh-tools\\（长期工具，写完过 check-script.py）', '工作区根、文档\\、C 盘临时目录、其它盘都不放——散落的脚本正是误删事故的土壤。'].join('\n');
       }
       return undefined;
     }
-
-    // 兜底：工具名里含 shell / bash / terminal / cmd 的一律按 shell 处理，
-    // 避免"换了个 harness 就整机不设防"（fail-closed 优先于漏拦）
     const nameLooksShell = /(shell|bash|zsh|terminal|cmd|exec)/i.test(String(exec.name || ''));
     if (!SHELL_TOOLS.has(exec.name) && !CODE_TOOLS.has(exec.name) && !nameLooksShell) return undefined;
     const args = exec.arguments ?? {};
-    const command = [args.command, args.code, args.script, args.cmd, args.text]
-      .filter((v) => typeof v === 'string')
-      .join('\n');
+    const command = [args.command, args.code, args.script, args.cmd, args.text].filter((v) => typeof v === 'string').join('\n');
     if (!command.trim()) return undefined;
-
-    // 可逆通道与只读预览，放行
-    if (/safe-delete\.py/i.test(command)) return undefined;
-    if (/-whatif\b/i.test(command)) return undefined;
-
-    // 2026-12-09 修：here-string 是数据不是命令，先剥掉再查脚本/命令位，
-    // 否则测试/生成脚本里出现的 `py.cmd "…"` 会被当成真实调用误拦。
-    const hay = command.replace(HERESTRING, ' ').replace(/\s+/g, ' ');
     const workdir = typeof args.workdir === 'string' ? args.workdir : '';
-
-    if (CMD_C.test(hay)) {
-      logBlock({
-        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-        rule: 'cmd /c（套脚本）', command: command.slice(0, 2000)
-      });
-      return deny(
-        { label: 'cmd /c（再用一层 cmd 套命令，内容不可见）' },
-        command,
-        '命令直接写；需要跑工具就用工具目录里的脚本（py.cmd 等），不要用 cmd /c 套一层。'
-      );
-    }
-
-    const bad = scriptViolation(hay, workdir, extraDirs);
-    if (bad) {
-      logBlock({
-        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-        rule: '外部脚本 ' + bad, command: command.slice(0, 2000)
-      });
-      return deny(
-        { label: `非工具目录的脚本：${bad}` },
-        command,
-        '脚本内容没法在执行前看清。先 read 它、确认没有删除逻辑，再单独跑；或把它挪进工具目录。'
-      );
-    }
-
-    const isShell = SHELL_TOOLS.has(exec.name) || nameLooksShell;
-    const flatInCode = config.codeFlatDeletes !== false
-      && (exec.name === 'python' || exec.name === 'node');
-    // 2026-12-09：`py.cmd -c "import os; os.remove(...)"` 绕开脚本文件检查的形态，
-    // 命令里出现 python/node 的 -c/-e 内联代码 + 删除调用，直接拒（要求写成脚本或走 safe-delete.py）。
-    if (config.blockInlineDeletes !== false
-        && /\b(py\.cmd|python(?:\.exe)?|py|node|node\.exe)\b[^\n|;&]{0,80}\s-(c|e)\s/i.test(hay)
-        && DELETE_IN_SOURCE.some((p) => p.re.test(hay))) {
-      logBlock({
-        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-        rule: '内联代码直接删除', command: command.slice(0, 2000)
-      });
-      return deny(
-        { label: '内联代码里直接删文件（python/node -c）' },
-        command,
-        '内联删除看不见目标清单。写成脚本并走可逆工具：\n'
-          + `  ${reversible} "<路径>" --dry-run\n`
-          + `  ${reversible} "<路径>"`
-      );
-    }
-    const wrapped = config.scanWrappedScripts === false
-      ? null
-      : wrappedScriptViolation(hay, workdir, extraDirs);
-    if (wrapped) {
-      logBlock({
-        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-        rule: '包装脚本 ' + wrapped.script, command: command.slice(0, 2000)
-      });
-      return deny(
-        { label: `py.cmd/python 跑的非工具脚本：${wrapped.script}` },
-        command,
-        [
-          '它不在工具目录里，且内容命中「' + wrapped.reason + '」。',
-          '执行前先 read 它；确认要删就走可逆工具（脚本里也调用它）：',
-          `  ${reversible} "<路径>" --dry-run`,
-          `  ${reversible} "<路径>"`,
-          '临时清理脚本只允许删自己的中间产物，不许按名字/通配批量删。',
-        ].join('\n')
-      );
-    }
-    const list = (isShell || flatInCode) ? RECURSIVE.concat(blockFlat ? FLAT : []) : RECURSIVE;
-    // 只看"命令位"：把 -Body / --message / -d 这类数据载荷里的引号段落剔掉。
-    // 否则一句普通回复（评论/提交信息/JSON）里出现删除命令的字面量就会被误拦。
-    const cmdOnly = stripDataPayloads(command);
-    const moveHit = MOVE.find((p) => p.re.test(cmdOnly.replace(/\s+/g, ' ')));
-    if (moveHit) {
-      logBlock({
-        at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-        rule: moveHit.label, command: command.slice(0, 2000)
-      });
-      return [
-        `【改名/移动拦截】${moveHit.label} 一律不做（2026-11-02 用户定）。`,
-        `命令：${command.replace(/\s+/g, ' ').trim().slice(0, 300)}`,
-        '',
-        '可以删除，但不可以改名或移动。要清理就删（走可逆工具）：',
-        `  ${reversible} "<路径>" --dry-run`,
-        `  ${reversible} "<路径>"`,
-      ].join('\n');
-    }
-    const hit = list.find((p) => p.re.test(cmdOnly.replace(/\s+/g, ' ')));
-    if (!hit) return undefined;
-
-    logBlock({
-      at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '',
-      rule: hit.label, command: command.slice(0, 2000)
-    });
-    return deny(hit, command);
+    const res = analyzeCommand(command, { workdir, extraDirs, workspaceRoot, toolName: exec.name, blockFlat, reversible, blockInline: config.blockInlineDeletes !== false, scanWrapped: config.scanWrappedScripts !== false });
+    if (!res) return undefined;
+    const baseLog = { at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '', rule: res.label, ruleId: res.ruleId || res.label, severity: res.severity || 'block', blockId: randomUUID(), command: command.slice(0, 2000) };
+    logBlock(baseLog);
+    if (res.warn) return undefined;
+    return deny({ label: res.label }, command, res.extra || (res.reason ? '命中：' + res.reason : undefined));
   });
 }
 
+// 仅给离线测试用
+export const __test = {
+  scriptViolation, wrappedScriptViolation, resolveScriptPath, insideAllowed, normalizeScriptPath, stripDataPayloads,
+  tokenize, splitTopLevel, stripStringLiterals, analyzeCommand, isStandaloneSafeDelete, isSafeMove, extractWrappers, extractInlineCodes,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 回收站数据接口（给 Client 的悬浮面板用）
@@ -536,8 +718,12 @@ function sendJson(res, status, body) {
 }
 
 function isLoopback(req) {
-  const host = String((req.headers && req.headers.host) || '').toLowerCase().split(':')[0];
-  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  const rawHost = String((req.headers && req.headers.host) || '').toLowerCase();
+  const host = rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : rawHost.split(':')[0];
+  const hostOk = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  const addr = String((req.socket && req.socket.remoteAddress) || '').toLowerCase();
+  const addrOk = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  return hostOk && addrOk;
 }
 
 const CONFIG_PATH = path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'dsh-safe-delete', 'config.json');
@@ -995,6 +1181,3 @@ function installRoutes(ctx) {
     },
   }), 'safe-delete-guard: empty route');
 }
-
-// 仅给离线测试用（node test/guard.test.mjs 直接 import 这三个纯函数）
-export const __test = { scriptViolation, wrappedScriptViolation, resolveScriptPath, insideAllowed };
