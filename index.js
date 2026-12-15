@@ -404,14 +404,6 @@ function safeDeleteDanger(tokens) {
     if (t === '--allow-outside' || t.startsWith('--allow-outside=')) {
       return { label: 'safe-delete.py 越界参数（--allow-outside）需人工执行', ruleId: 'P005' };
     }
-    if (t === '--to') {
-      const val = lower[i + 1] || '';
-      if (val === 'bin' || val.startsWith('bin')) return { label: 'safe-delete.py --to bin（系统回收站配额满会静默永久删除）', ruleId: 'P006' };
-      continue;
-    }
-    if (t.startsWith('--to=') && t.slice(5) === 'bin') {
-      return { label: 'safe-delete.py --to bin（系统回收站配额满会静默永久删除）', ruleId: 'P006' };
-    }
     if (SAFE_DELETE_VALUE_FLAGS.has(t)) i++;
   }
   return null;

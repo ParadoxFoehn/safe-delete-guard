@@ -1,5 +1,23 @@
 # CHANGELOG
 
+## 1.2.14 - 2026-12-15
+
+### 补齐三处边界：自定义隔离区、purge IO 失败、`--to bin`
+
+- **`--trash-dir` journal-only 可见**：`_read_index(extra_roots)` 接收调用方显式隔离区，
+  `--list` / `--restore` / `--restore-all` / `--purge` / `--purge-older-than` 都会把
+  `args.trash_dir` 传给扫描，移动失败留下的 `journal.json` 条目不再只在设置
+  `SAFE_DELETE_TRASH` 时可见。
+- **`--purge` IO 失败结构化**：预检（id 存在/保护级别/`--confirm-protected`）仍在删除前一次完成；
+  执行中遇到占用/权限等 IO 失败时，不再抛出半截状态，而是返回 `ok:false`，并给出
+  `deleted`（已成功删除）、`failed`（失败条目）、`remaining`（剩余未删 id）与
+  `error.code=purge_io_failed`；已完成条目记录墓碑，失败条目保留可复查/可重试。
+- **守卫放行 `--to bin`**：删除 P006 拦截；`safe-delete.py <路径> --to bin` 显式调用不再被守卫拒绝，
+  系统回收站仍由 `Clear-RecycleBin` 规则 R007 保护（模型不能自行清空）。
+- **测试**：`guard-matrix` 增至 60 条（`--to bin` 放行 + `Clear-RecycleBin` 直拦/包装拦），
+  `safe-delete-regression` 增至 9 项（自定义 `--trash-dir` journal-only、purge IO 失败结构化）；
+  `replay-guard` 11/11、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。
+
 ## 1.2.13 - 2026-12-15
 
 ### 修掉「部分执行 / 自动清理绕过 / 守卫豁免过宽」

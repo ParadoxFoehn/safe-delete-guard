@@ -61,7 +61,7 @@ WORKSPACE = os.path.abspath(os.environ.get("SAFE_DELETE_HOME") or os.getcwd())
 TEMP = os.path.abspath(os.environ.get("TEMP") or r"C:\Windows\Temp")
 TRASH_DIRNAME = ".dsh-trash"
 WORKSPACE_TRASH = os.path.join(WORKSPACE, "_回收站")
-TOOL_VERSION = "1.2.13"
+TOOL_VERSION = "1.2.14"
 DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(
     os.environ.get("USERPROFILE", r"C:\Users\Default"), ".dsh")
 DSH_ROOT = os.environ.get("DSH_ROOT") or r"D:\Software\DeepSeekHarness"
@@ -357,13 +357,13 @@ def _all_trash_roots(extra=()):
     return roots
 
 
-def _auto_purge(days, verbose=True):
+def _auto_purge(days, verbose=True, extra_roots=()):
     """隔离区里超过保留期的东西永久删除。返回删掉的 id 列表。"""
     if days is None or days <= 0:
         return []
     cutoff = time.time() - float(days) * 86400
     removed = []
-    for rec in _read_index():
+    for rec in _read_index(extra_roots):
         if _is_protected_origin(rec):
             continue
         entry = rec.get("entry_dir") or ""
@@ -382,7 +382,7 @@ def _auto_purge(days, verbose=True):
         except Exception as e:
             if verbose:
                 sys.stderr.write("[warn] 自动清理失败 %s：%s\n" % (rec["id"], e))
-    for rec in _read_index():
+    for rec in _read_index(extra_roots):
         _prune_empty(rec.get("root"))
     if removed and verbose:
         sys.stderr.write("[清理] 隔离区超过 %.0f 天，已永久删除 %d 项\n" % (days, len(removed)))
@@ -939,10 +939,12 @@ def _scan_journals(extra_roots=()):
     return recs
 
 
-def _read_index():
+def _read_index(extra_roots=()):
     """以磁盘为准：先扫 manifest（真实位置），再用索引补历史记录。
 
-    索引是缓存，可能在布局变更后过期（例如早期写的是 <root>/<id>）。"""
+    索引是缓存，可能在布局变更后过期（例如早期写的是 <root>/<id>）。
+    extra_roots 用于调用方显式指定的隔离区（如 --trash-dir），
+    保证第一次移动失败留下的 journal-only 条目也能被 --list/--restore 看到。"""
     recs, seen = [], set()
     indexed = []
     if os.path.exists(INDEX):
@@ -959,6 +961,7 @@ def _read_index():
         except OSError:
             pass
     extra = [r.get("root") for r in indexed if r.get("root")]
+    extra.extend(os.path.abspath(x) for x in extra_roots if x)
     for d in _scan_manifests(extra):
         if d["id"] not in seen:
             seen.add(d["id"])
@@ -1349,6 +1352,7 @@ def main():
     ap.add_argument("--turn", type=int, metavar="N", help="覆盖轮次（默认从 DSH 取）")
     ap.add_argument("--show-cfg", action="store_true")
     args = ap.parse_args()
+    extra_roots = [args.trash_dir] if args.trash_dir else []
     global ALLOW_DSH
     if getattr(args, "allow_dsh", False):
         ALLOW_DSH = True
@@ -1396,7 +1400,7 @@ def main():
         return 0
 
     if args.list:
-        recs = _read_index()
+        recs = _read_index(extra_roots)
         recs = [r for r in recs if os.path.isdir(r.get("entry_dir", ""))]
         recs.sort(key=lambda r: r["created"], reverse=True)
         out = {"ok": True, "action": "list",
@@ -1463,7 +1467,7 @@ def main():
         except Refuse as e:
             _fail(e.code, e.message, e.hint, js)
         if args.restore_all:
-            lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
+            lively = [r for r in _read_index(extra_roots) if os.path.isdir(r.get("entry_dir", ""))]
             if args.session:
                 lively = [r for r in lively if (r.get("session") or "") == args.session]
             lively.sort(key=lambda r: r["created"], reverse=True)
@@ -1487,7 +1491,7 @@ def main():
                                  "message": "部分还原失败", "hint": "见 results[].failed"}}
                       if any_fail else {})}, js)
             return 1 if any_fail else 0
-        lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
+        lively = [r for r in _read_index(extra_roots) if os.path.isdir(r.get("entry_dir", ""))]
         lively.sort(key=lambda r: r["created"], reverse=True)
         key = str(args.restore)
         if key == "last":
@@ -1529,7 +1533,7 @@ def main():
             for rid in args.purge:
                 if rid not in wanted:
                     wanted.append(rid)
-            by_id = {r["id"]: r for r in _read_index()
+            by_id = {r["id"]: r for r in _read_index(extra_roots)
                      if os.path.isdir(r.get("entry_dir", ""))}
             missing = [rid for rid in wanted if rid not in by_id]
             if missing:
@@ -1540,7 +1544,7 @@ def main():
         else:
             cutoff = time.time() - args.purge_older_than * 86400
             recs = []
-            for r in _read_index():
+            for r in _read_index(extra_roots):
                 try:
                     ts = datetime.datetime.fromisoformat(r["created"]).timestamp()
                 except Exception:
@@ -1560,14 +1564,38 @@ def main():
                   "这些回收记录来自软保护目录，永久删除需要 --yes 和 --confirm-protected"
                   "（未删除任何东西）：%s" % ", ".join(protected_ids),
                   "先确认内容确实不要了，再加 --confirm-protected。", js)
-        total = {"id": ",".join(r["id"] for r in recs), "items": []}
-        for r in recs:
-            _rimraf(r["entry_dir"], [r.get("root")])
+        total_id = ",".join(r["id"] for r in recs)
+        deleted_ids, deleted_items = [], []
+        for idx, r in enumerate(recs):
+            try:
+                _rimraf(r["entry_dir"], [r.get("root")])
+            except Exception as e:
+                # 预检通过不代表每个文件都删得掉（被占用/无权限）。
+                # 已完成的条目已落墓碑；失败项与后续未尝试项如实返回，不伪装成全部成功。
+                remaining = [x["id"] for x in recs[idx:]]
+                for root in _all_trash_roots(extra_roots):
+                    _prune_empty(root)
+                _emit({
+                    "ok": False, "action": "purge", "id": total_id,
+                    "items": deleted_items,
+                    "deleted": deleted_ids,
+                    "failed": {"id": r["id"], "entry_dir": r["entry_dir"],
+                               "error": str(e)},
+                    "remaining": remaining,
+                    "error": {
+                        "code": "purge_io_failed",
+                        "message": "永久删除中途失败：已删除 %d 条，剩余 %d 条；%s 删除失败（%s）"
+                                   % (len(deleted_ids), len(remaining), r["id"], e),
+                        "hint": "失败项可能被占用或无权限；处理后可重新 --purge 剩余 id。",
+                    },
+                }, js)
+                return 1
             _mark_gone(r["id"], "手动 --purge")
-            total["items"].append({"orig": r["entry_dir"]})
-        for root in _all_trash_roots():
+            deleted_ids.append(r["id"])
+            deleted_items.append({"orig": r["entry_dir"]})
+        for root in _all_trash_roots(extra_roots):
             _prune_empty(root)
-        _emit({"ok": True, "action": "purge", "id": total["id"], "items": total["items"]}, js)
+        _emit({"ok": True, "action": "purge", "id": total_id, "items": deleted_items}, js)
         return 0
 
     if args.to not in ("trash", "bin"):
@@ -1635,7 +1663,7 @@ def main():
     # --restore / --purge / --list 不触发（否则想还原一条 7 天前的会被先删掉）。
     ret = args.retention_days if args.retention_days is not None else RETENTION_DAYS
     if not args.no_auto_purge:
-        removed = _auto_purge(ret, verbose=not js)
+        removed = _auto_purge(ret, verbose=not js, extra_roots=extra_roots)
         if removed and js:
             sys.stderr.write("[清理] 已按 %.0f 天保留期永久删除 %d 项\n" % (ret, len(removed)))
 

@@ -37,9 +37,11 @@ t('G1 block unclosed quote', () => deny('py.cmd dsh-tools\\safe-delete.py "x'));
 t('G1 allow cd ; safe-delete', () => allow('cd D:\\Harness工作区; py.cmd dsh-tools\\safe-delete.py x'));
 t('G1 block safe-delete --purge', () => deny('py.cmd dsh-tools\\safe-delete.py --purge abc --yes'));
 t('G1 block safe-delete --allow-outside', () => deny('py.cmd dsh-tools\\safe-delete.py x --allow-outside'));
-t('G1 block safe-delete --to bin', () => deny('py.cmd dsh-tools\\safe-delete.py x --to bin'));
+t('G1 allow safe-delete --to bin', () => allow('py.cmd dsh-tools\\safe-delete.py x --to bin'));
 t('G1 allow safe-delete --to trash', () => allow('py.cmd dsh-tools\\safe-delete.py x --to trash'));
 t('G1 block wrapped safe-delete --purge', () => deny('cmd /c python dsh-tools\\safe-delete.py --purge abc --yes'));
+t('R007 block Clear-RecycleBin', () => deny('Clear-RecycleBin -Force'));
+t('R007 block wrapped Clear-RecycleBin', () => deny('cmd /c powershell -Command "Clear-RecycleBin -Force"'));
 
 // G3 字符串字面量 / 动态原语 / here-string
 t('G3 allow literal rm', () => allow('git commit -m "rm -rf / doc"'));

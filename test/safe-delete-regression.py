@@ -5,6 +5,7 @@
 """
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -178,6 +179,70 @@ def main():
         check(rc == 0 and data.get("ok"), "journal-only restore failed: %s %s" % (out, err))
         check(os.path.isfile(orig6) and open(orig6, encoding="utf-8").read() == "journal",
               "journal-only file not restored")
+        passed += 1
+
+        # v1.2.14 --trash-dir 指定的隔离区里，journal-only 条目也能 --list/--restore
+        home7 = os.path.join(base, "home7")
+        os.makedirs(home7, exist_ok=True)
+        custom7 = os.path.join(home7, "_custom_trash")
+        entry7 = os.path.join(custom7, "s", "t", "journalcustom1")
+        os.makedirs(entry7, exist_ok=True)
+        moved7 = os.path.join(entry7, "moved.txt")
+        with open(moved7, "w", encoding="utf-8") as f:
+            f.write("journal-custom")
+        orig7 = os.path.join(home7, "orig-custom.txt")
+        with open(os.path.join(entry7, "journal.json"), "w", encoding="utf-8") as f:
+            json.dump({"id": "journalcustom1", "created": "2026-12-15T00:00:00",
+                       "root": custom7, "session": "s", "turn": 1, "turnLabel": "t",
+                       "note": "", "status": "failed",
+                       "items": [{"orig": orig7, "dest": moved7, "kind": "file",
+                                  "files": 1, "bytes": 1}],
+                       "moved": [{"orig": orig7, "dest": moved7}]}, f, ensure_ascii=False)
+        env7 = {"SAFE_DELETE_TRASH": os.path.join(home7, "_env_trash")}
+        rc, data, out, err = jrun(home7, ["--list", "--trash-dir", custom7], env7)
+        check(rc == 0 and any(x.get("id") == "journalcustom1" for x in data.get("items", [])),
+              "custom --trash-dir journal-only entry not listed: %s %s" % (out, err))
+        rc, data, out, err = jrun(home7, ["--restore", "journalcustom1", "--trash-dir", custom7], env7)
+        check(rc == 0 and data.get("ok"), "custom --trash-dir journal-only restore failed: %s %s" % (out, err))
+        check(os.path.isfile(orig7) and open(orig7, encoding="utf-8").read() == "journal-custom",
+              "custom --trash-dir journal-only file not restored")
+        passed += 1
+
+        # v1.2.14 --purge IO 中途失败：结构化错误，已删/失败/剩余如实返回
+        home8 = os.path.join(base, "home8")
+        os.makedirs(home8, exist_ok=True)
+        f8a = make_entry(home8, "p8a.txt", "a")
+        f8b = make_entry(home8, "p8b.txt", "b")
+        rc, data, out, err = jrun(home8, [f8a])
+        check(rc == 0 and data.get("ok"), "home8 trash a: %s" % out)
+        id8a = data["id"]
+        rc, data, out, err = jrun(home8, [f8b])
+        check(rc == 0 and data.get("ok"), "home8 trash b: %s" % out)
+        id8b = data["id"]
+        rc, data, out, err = jrun(home8, ["--list"])
+        rec8b = next(x for x in data.get("items", []) if x.get("id") == id8b)
+        target8 = None
+        for dp, _dn, fns in os.walk(rec8b["entry_dir"]):
+            for fn in fns:
+                if fn not in ("manifest.json", "journal.json"):
+                    target8 = os.path.join(dp, fn)
+        check(target8 is not None, "home8 stored file missing")
+        os.chmod(target8, stat.S_IREAD)  # Windows: 只读属性让删除失败
+        try:
+            rc, data, out, err = jrun(home8, ["--purge", id8a, id8b, "--yes"])
+            check(rc != 0 and data.get("ok") is False, "purge IO failure should return ok=false: %s" % out)
+            check(data.get("deleted") == [id8a], "purge did not report deleted id: %s" % out)
+            check((data.get("failed") or {}).get("id") == id8b, "purge did not report failed id: %s" % out)
+            check((data.get("error") or {}).get("code") == "purge_io_failed",
+                  "purge IO failure not structured: %s" % out)
+            check(id8b in (data.get("remaining") or []), "purge did not report remaining id: %s" % out)
+            rc, data, out, err = jrun(home8, ["--list"])
+            check(any(x.get("id") == id8b for x in data.get("items", [])),
+                  "failed purge entry disappeared: %s" % out)
+        finally:
+            os.chmod(target8, stat.S_IWRITE)
+        rc, data, out, err = jrun(home8, ["--purge", id8b, "--yes"])
+        check(rc == 0 and data.get("ok"), "retry purge after unlock failed: %s %s" % (out, err))
         passed += 1
 
         print("RESULT pass=%d fail=0" % passed)
