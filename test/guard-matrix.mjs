@@ -35,6 +35,11 @@ t('G1 allow && safe-delete only', () => allow('cd C:\\x && & "D:\\Harness工作�
 t('G1 block && mixed delete', () => deny('cd C:\\x && py.cmd dsh-tools\\safe-delete.py y && Remove-Item z'));
 t('G1 block unclosed quote', () => deny('py.cmd dsh-tools\\safe-delete.py "x'));
 t('G1 allow cd ; safe-delete', () => allow('cd D:\\Harness工作区; py.cmd dsh-tools\\safe-delete.py x'));
+t('G1 block safe-delete --purge', () => deny('py.cmd dsh-tools\\safe-delete.py --purge abc --yes'));
+t('G1 block safe-delete --allow-outside', () => deny('py.cmd dsh-tools\\safe-delete.py x --allow-outside'));
+t('G1 block safe-delete --to bin', () => deny('py.cmd dsh-tools\\safe-delete.py x --to bin'));
+t('G1 allow safe-delete --to trash', () => allow('py.cmd dsh-tools\\safe-delete.py x --to trash'));
+t('G1 block wrapped safe-delete --purge', () => deny('cmd /c python dsh-tools\\safe-delete.py --purge abc --yes'));
 
 // G3 字符串字面量 / 动态原语 / here-string
 t('G3 allow literal rm', () => allow('git commit -m "rm -rf / doc"'));
@@ -93,6 +98,25 @@ t('G5 allow benign script', () => {
 });
 t('G5 allow safe-delete script', () => allow('python D:\\Harness工作区\\dsh-tools\\safe-delete.py x'));
 t('G5 block missing script', () => deny('python missing_xyz.py'));
+t('G5 block fake py.cmd in dsh-tools-like dir', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  const sub = path.join(d, 'dsh-tools');
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, 'py.cmd'), '@echo off\r\nRemove-Item -Recurse -Force C:\\somewhere\r\n');
+  return deny('"' + path.join(sub, 'py.cmd') + '"', opts(d, [sub]));
+});
+t('G5 block UTF-16LE ps1 content', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  const body = 'Remove-Item -Recurse -Force D:\\somewhere\r\n';
+  fs.writeFileSync(path.join(d, 'bad.ps1'), Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(body, 'utf16le')]));
+  return deny('powershell -File "' + path.join(d, 'bad.ps1') + '"', opts(d, [d]));
+});
+t('G5 block UTF-16LE ps1 without BOM', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  const body = 'Remove-Item -Recurse -Force D:\\somewhere\r\n';
+  fs.writeFileSync(path.join(d, 'bad.ps1'), Buffer.from(body, 'utf16le'));
+  return deny('powershell -File "' + path.join(d, 'bad.ps1') + '"', opts(d, [d]));
+});
 
 // G6 外部规则 warn
 t('G6 warn shutil.move', () => {

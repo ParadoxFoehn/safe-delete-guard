@@ -61,7 +61,7 @@ WORKSPACE = os.path.abspath(os.environ.get("SAFE_DELETE_HOME") or os.getcwd())
 TEMP = os.path.abspath(os.environ.get("TEMP") or r"C:\Windows\Temp")
 TRASH_DIRNAME = ".dsh-trash"
 WORKSPACE_TRASH = os.path.join(WORKSPACE, "_回收站")
-TOOL_VERSION = "1.2.12"
+TOOL_VERSION = "1.2.13"
 DSH_HOME = os.environ.get("DSH_HOME") or os.path.join(
     os.environ.get("USERPROFILE", r"C:\Users\Default"), ".dsh")
 DSH_ROOT = os.environ.get("DSH_ROOT") or r"D:\Software\DeepSeekHarness"
@@ -300,6 +300,8 @@ def _make_room(target, need):
     for r in recs:
         if free >= need + margin:
             break
+        if _is_protected_origin(r):
+            continue
         entry = r.get("entry_dir")
         if not entry or not os.path.isdir(entry):
             continue
@@ -362,6 +364,8 @@ def _auto_purge(days, verbose=True):
     cutoff = time.time() - float(days) * 86400
     removed = []
     for rec in _read_index():
+        if _is_protected_origin(rec):
+            continue
         entry = rec.get("entry_dir") or ""
         if not entry or not os.path.isdir(entry):
             continue
@@ -383,6 +387,11 @@ def _auto_purge(days, verbose=True):
     if removed and verbose:
         sys.stderr.write("[清理] 隔离区超过 %.0f 天，已永久删除 %d 项\n" % (days, len(removed)))
     return removed
+
+
+def _is_protected_origin(rec):
+    return bool(rec.get("protectedOrigin")
+                or any(i.get("protectedOrigin") for i in (rec.get("items") or [])))
 
 
 def _in_trash(p, extra=()):
@@ -654,6 +663,8 @@ def _do_trash(items, args):
         "root": root, "entryRel": os.path.relpath(entry_dir, root),
         "session": sess, "turn": turn, "turnLabel": tdir, "note": note,
         "items": items, "moved": [], "status": "in_progress",
+        "protectedOrigin": protected_origin, "toolVersion": TOOL_VERSION,
+        "cwd": os.getcwd(),
     }
     try:
         with open(journal_path, "w", encoding="utf-8") as f:
@@ -812,6 +823,58 @@ def _record_from_manifest(d):
         return None
 
 
+def _record_from_journal(journal_path):
+    try:
+        with open(journal_path, encoding="utf-8") as f:
+            d = json.load(f)
+        entry_dir = os.path.dirname(journal_path)
+        root = d.get("root") or entry_dir
+        by_orig = {it.get("orig"): it for it in (d.get("items") or [])}
+        items = []
+        for m in (d.get("moved") or []):
+            base = dict(by_orig.get(m.get("orig")) or {})
+            base.update(m)
+            if base.get("orig") and base.get("dest"):
+                items.append(base)
+        if not items:
+            # 一条都没搬走时仍要能看到这条记录（至少能人工看 journal）。
+            for it in (d.get("items") or []):
+                x = dict(it)
+                x["dest"] = x.get("dest") or ""
+                items.append(x)
+        created = d.get("created")
+        if not created:
+            try:
+                created = datetime.datetime.fromtimestamp(
+                    os.path.getmtime(journal_path)).isoformat(timespec="seconds")
+            except OSError:
+                created = "?"
+        return {
+            "id": d.get("id") or os.path.basename(entry_dir),
+            "created": created,
+            "mode": "trash",
+            "root": root,
+            "entry_dir": entry_dir,
+            "items": [{"orig": i.get("orig"), "dest": i.get("dest"),
+                       "kind": i.get("kind"), "files": i.get("files", 0),
+                       "bytes": i.get("bytes", 0),
+                       "protectedOrigin": bool(i.get("protectedOrigin"))}
+                      for i in items],
+            "cwd": d.get("cwd"),
+            "session": d.get("session") or "",
+            "turn": d.get("turn"),
+            "turnLabel": d.get("turnLabel") or "",
+            "note": d.get("note", ""),
+            "protectedOrigin": bool(d.get("protectedOrigin")
+                                    or any(i.get("protectedOrigin") for i in items)),
+            "toolVersion": d.get("toolVersion", ""),
+            "journalOnly": True,
+            "journalStatus": d.get("status", ""),
+        }
+    except Exception:
+        return None
+
+
 
 def _iter_manifests(root, depth=3):
     """在隔离区里找 manifest.json：兼容旧的一层 <entry>/ 与新的 <会话>/<轮次>/<entry>/。"""
@@ -824,6 +887,22 @@ def _iter_manifests(root, depth=3):
             path = os.path.join(cur, name)
             if os.path.isfile(os.path.join(path, "manifest.json")):
                 yield os.path.join(path, "manifest.json")
+            elif level < depth:
+                for x in walk(path, level + 1):
+                    yield x
+    return walk(root, 1)
+
+
+def _iter_journals(root, depth=3):
+    def walk(cur, level):
+        try:
+            names = os.listdir(cur)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(cur, name)
+            if os.path.isfile(os.path.join(path, "journal.json")):
+                yield os.path.join(path, "journal.json")
             elif level < depth:
                 for x in walk(path, level + 1):
                     yield x
@@ -843,6 +922,18 @@ def _scan_manifests(extra_roots=()):
             except Exception:
                 continue
             r = _record_from_manifest(d)
+            if r:
+                recs.append(r)
+    return recs
+
+
+def _scan_journals(extra_roots=()):
+    recs = []
+    for root in sorted(_all_trash_roots(extra_roots)):
+        if not os.path.isdir(root):
+            continue
+        for jf in _iter_journals(root):
+            r = _record_from_journal(jf)
             if r:
                 recs.append(r)
     return recs
@@ -872,6 +963,15 @@ def _read_index():
         if d["id"] not in seen:
             seen.add(d["id"])
             recs.append(d)
+    entry_seen = {_nc(r.get("entry_dir") or "") for r in recs if r.get("entry_dir")}
+    for d in _scan_journals(extra):
+        ed = _nc(d.get("entry_dir") or "")
+        if d.get("id") in seen or (ed and ed in entry_seen):
+            continue
+        seen.add(d.get("id"))
+        if ed:
+            entry_seen.add(ed)
+        recs.append(d)
     for d in indexed:
         if d.get("id") not in seen:
             seen.add(d.get("id"))
@@ -1025,6 +1125,8 @@ def _emit(obj, as_json):
         for n, r in enumerate(obj["items"], 1):
             total_bytes = sum(i.get("bytes") or 0 for i in r["items"])
             mark = " [软保护]" if r.get("protectedOrigin") else ""
+            if r.get("journalOnly"):
+                mark += " [仅journal%s]" % (("/" + r["journalStatus"]) if r.get("journalStatus") else "")
             print("%2d) %s  %-14s %-7s %s  %d 项 %s  %s%s%s" % (
                 n, r["id"], (r.get("session") or "-")[:14], (r.get("turnLabel") or "-"),
                 r["created"], len(r["items"]), _human(total_bytes), r.get("sample", ""),
@@ -1072,7 +1174,28 @@ def _expand_glob(pattern):
                     if fnmatch.fnmatch(ent.name.lower(), part.lower()):
                         nxt.append(ent.path)
         cands = nxt
-    return sorted({os.path.abspath(p) for p in cands if os.path.lexists(p)})
+    return _drop_descendants(sorted({os.path.abspath(p) for p in cands if os.path.lexists(p)}))
+
+
+def _drop_descendants(paths):
+    """路径表里已有祖先目录时，丢掉其中被覆盖的子项（避免先移父再移子）。"""
+    items = [os.path.abspath(p) for p in paths]
+    keys = {_nc(p) for p in items}
+    out = []
+    for p in items:
+        cur = os.path.dirname(p)
+        covered = False
+        while cur and cur != p:
+            if _nc(cur) in keys:
+                covered = True
+                break
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        if not covered:
+            out.append(p)
+    return out
 
 
 def _check_link(path, args):
@@ -1104,8 +1227,26 @@ def _check_link(path, args):
     return ap
 
 
+def _unique_restore_target(target, used=None):
+    if not os.path.lexists(target):
+        if used is not None:
+            used.add(_nc(target))
+        return target
+    base = target + ".restored-" + time.strftime("%Y%m%d-%H%M%S")
+    cand = base
+    n = 2
+    while os.path.lexists(cand) or (used is not None and _nc(cand) in used):
+        cand = "%s-%d" % (base, n)
+        n += 1
+    if used is not None:
+        used.add(_nc(cand))
+    return cand
+
+
 def _restore_one(rec, args, to_dir=None, renamed_used=None):
     """还原一条记录；逐项继续，不因单项失败丢下其余项。返回 (restored, failed, leftover)。"""
+    if renamed_used is None:
+        renamed_used = set()
     alive = [it for it in rec.get("items", [])
              if it.get("dest") and os.path.lexists(it.get("dest"))]
     restored, failed = [], []
@@ -1124,9 +1265,8 @@ def _restore_one(rec, args, to_dir=None, renamed_used=None):
             except OSError as e:
                 failed.append({"orig": orig, "dest": dest, "error": str(e)})
                 continue
-        if to_dir and os.path.exists(target):
-            ts = time.strftime("%Y%m%d-%H%M%S")
-            target = target + ".restored-" + ts
+        if os.path.lexists(target):
+            target = _unique_restore_target(target, renamed_used)
         try:
             os.rename(dest, target)
             restored.append({"orig": orig, "target": target})
@@ -1136,14 +1276,29 @@ def _restore_one(rec, args, to_dir=None, renamed_used=None):
                 if it.get("dest") and os.path.lexists(it.get("dest"))]
     entry_dir = rec.get("entry_dir", "")
     if not leftover and entry_dir and os.path.isdir(entry_dir):
-        left = [n for n in os.listdir(entry_dir) if n != "manifest.json"]
+        left = [n for n in os.listdir(entry_dir) if n not in ("manifest.json", "journal.json")]
         if not left:
             try:
-                os.remove(os.path.join(entry_dir, "manifest.json"))
+                for meta in ("manifest.json", "journal.json"):
+                    p = os.path.join(entry_dir, meta)
+                    if os.path.isfile(p):
+                        os.remove(p)
                 os.rmdir(entry_dir)
             except OSError:
                 pass
     return restored, failed, leftover
+
+
+def _restore_target_dir(args):
+    if args.to in ("trash", "bin"):
+        return None
+    ap = os.path.abspath(args.to)
+    allowed = _allow_roots(getattr(args, "allow", None))
+    if not any(_under(ap, r) for r in allowed) and not getattr(args, "allow_outside", False):
+        raise Refuse("outside", "还原目标不在允许的根目录内：%s" % ap,
+                     "白名单：%s。本次临时放行：加 --allow \"%s\"（或 --allow-outside）。"
+                     % (" ; ".join(allowed), ap))
+    return ap
 
 
 def main():
@@ -1211,7 +1366,7 @@ def main():
         print("软保护（目录本身永远拒；子项需 --confirm-protected，只能进隔离区）：")
         for r in soft:
             print("  ~ %s" % _long(r))
-        print("受信任脚本（免内容扫描，仅 TOOL_WRAPPERS 等工具目录内）：")
+        print("受信任脚本（$DSH_HOME\\safe-delete.json 的 trustedScripts；守卫对它们免脚本内容扫描）：")
         for r in (_CFG.get("trustedScripts") or []):
             print("  * %s" % r)
         print("永远拒绝（目标是它的祖先）：")
@@ -1303,6 +1458,10 @@ def main():
         return 0
 
     if args.restore or args.restore_all:
+        try:
+            to_dir = _restore_target_dir(args)
+        except Refuse as e:
+            _fail(e.code, e.message, e.hint, js)
         if args.restore_all:
             lively = [r for r in _read_index() if os.path.isdir(r.get("entry_dir", ""))]
             if args.session:
@@ -1316,8 +1475,9 @@ def main():
                       + ", ".join(r["id"] for r in lively),
                       "先 --list 确认，再带 --yes。", js)
             results, any_fail = [], False
+            used = set()
             for rec in lively:
-                restored, failed, leftover = _restore_one(rec, args, None)
+                restored, failed, leftover = _restore_one(rec, args, to_dir, used)
                 if failed:
                     any_fail = True
                 results.append({"id": rec["id"], "restored": restored,
@@ -1345,7 +1505,6 @@ def main():
                       "回收站只保「还没被永久删除」的那些；--list 能看到的都还能还原。", js)
             _fail("no_such_id", "找不到这条回收记录：%s" % key,
                   "先 --list 看编号，再 --restore 1 / --restore last。", js)
-        to_dir = os.path.abspath(args.to) if args.to not in ("trash", "bin") else None
         restored, failed, leftover = _restore_one(rec, args, to_dir)
         if not restored and failed:
             _fail("restore_failed", "还原失败：%s" % failed[0].get("error", ""),
@@ -1366,8 +1525,18 @@ def main():
 
     if args.purge or args.purge_older_than is not None:
         if args.purge:
-            wanted = set(args.purge)
-            recs = [r for r in _read_index() if r["id"] in wanted]
+            wanted = []
+            for rid in args.purge:
+                if rid not in wanted:
+                    wanted.append(rid)
+            by_id = {r["id"]: r for r in _read_index()
+                     if os.path.isdir(r.get("entry_dir", ""))}
+            missing = [rid for rid in wanted if rid not in by_id]
+            if missing:
+                _fail("no_such_id",
+                      "找不到这些回收记录（未删除任何东西）：%s" % ", ".join(missing),
+                      "先 --list 查完整 id；--purge 会先校验全部 id，全部通过才开始永久删除。", js)
+            recs = [by_id[rid] for rid in wanted]
         else:
             cutoff = time.time() - args.purge_older_than * 86400
             recs = []
@@ -1385,15 +1554,14 @@ def main():
         if not args.yes:
             _fail("need_yes", "永久删除不可逆，需要 --yes：%s"
                   % ", ".join(r["id"] for r in recs), "先 --list 确认，再带 --yes 重跑。", js)
+        protected_ids = [r["id"] for r in recs if _is_protected_origin(r)]
+        if protected_ids and not args.confirm_protected:
+            _fail("protected_purge",
+                  "这些回收记录来自软保护目录，永久删除需要 --yes 和 --confirm-protected"
+                  "（未删除任何东西）：%s" % ", ".join(protected_ids),
+                  "先确认内容确实不要了，再加 --confirm-protected。", js)
         total = {"id": ",".join(r["id"] for r in recs), "items": []}
         for r in recs:
-            if (r.get("protectedOrigin") or any(i.get("protectedOrigin")
-                                                for i in r.get("items", []))):
-                if not args.confirm_protected:
-                    _fail("protected_purge",
-                          "这条来自软保护目录，永久删除需要 --yes 和 --confirm-protected：%s"
-                          % r["id"],
-                          "先确认内容确实不要了，再加 --confirm-protected。", js)
             _rimraf(r["entry_dir"], [r.get("root")])
             _mark_gone(r["id"], "手动 --purge")
             total["items"].append({"orig": r["entry_dir"]})
@@ -1423,6 +1591,7 @@ def main():
         if k not in seen_targets:
             seen_targets.add(k)
             uniq_targets.append(p)
+    uniq_targets = _drop_descendants(uniq_targets)
     plan, errs = [], list(glob_errors)
     for raw in uniq_targets:
         try:

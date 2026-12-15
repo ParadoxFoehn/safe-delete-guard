@@ -83,7 +83,6 @@ function isTempDropzone(p) {
   return false;
 }
 const TOOL_SEGMENTS = ['\\dsh-tools\\', '\\dsh-plugins\\', '\\.dsh\\skills\\', '\\.dsh\\workflows\\', '\\.dsh\\plugins\\', '\\.dsh\\bin\\'];
-const TOOL_WRAPPERS = new Set(['py.cmd', 'py.ps1', 'boot.cmd', 'cross_ocr.cmd', 'moss-transcribe.cmd', 'dsh-doctor.cmd', 'dsh-web.cmd', 'plugin.cmd', 'asar.cmd', 'fix-ports.cmd']);
 const DEFAULT_REVERSIBLE = 'py.cmd dsh-tools\\safe-delete.py';
 const WRAPPER_SCRIPT_TOOLS = new Set(['py.cmd', 'py.ps1', 'py', 'python', 'python.exe']);
 const PY_INTERPRETERS = new Set(['py', 'python', 'python.exe']);
@@ -215,10 +214,14 @@ function resolveScriptPath(tok, workdir, bases) {
 }
 function insideAllowed(norms, extraDirs) {
   const list = Array.isArray(norms) ? norms : [norms];
+  const dirs = (Array.isArray(extraDirs) ? extraDirs : [])
+    .map((d) => String(d || '').replace(/^\\+/, '').replace(/[\\/]+$/, '').toLowerCase())
+    .filter(Boolean);
   return list.some((norm) => {
-    const probe = '\\' + norm.replace(/^\\+/, '');
+    const n = String(norm || '').replace(/^\\+/, '').toLowerCase();
+    const probe = '\\' + n;
     if (TOOL_SEGMENTS.some((s) => probe.includes(s))) return true;
-    return extraDirs.some((d) => probe.startsWith(d + '\\') || probe === d);
+    return dirs.some((d) => n === d || n.startsWith(d + '\\'));
   });
 }
 
@@ -364,27 +367,67 @@ function safeDeleteToolPaths(workspaceRoot) {
 function isSafeDeleteToolPath(p, workspaceRoot) {
   return safeDeleteToolPaths(workspaceRoot).includes(normalizeScriptPath(p));
 }
-function isStandaloneSafeDelete(text, workdir, workspaceRoot) {
+function standaloneSafeDelete(text, workdir, workspaceRoot) {
   const s = String(text || '').trim();
-  if (s.includes('&&') || s.includes('||')) return false;
-  if (hasUnclosedQuote(s)) return false;
+  if (s.includes('&&') || s.includes('||')) return null;
+  if (hasUnclosedQuote(s)) return null;
   const segs = splitTopLevel(s);
-  if (segs.length === 0 || segs.length > 2) return false;
+  if (segs.length === 0 || segs.length > 2) return null;
   let final = segs[segs.length - 1];
-  if (segs.length === 2 && !/^(?:cd|set-location|pushd)\b/i.test(segs[0])) return false;
-  if (hasTopLevelOp(final)) return false;
-  if (segs.length === 2 && hasTopLevelOp(segs[0])) return false;
+  if (segs.length === 2 && !/^(?:cd|set-location|pushd)\b/i.test(segs[0])) return null;
+  if (hasTopLevelOp(final)) return null;
+  if (segs.length === 2 && hasTopLevelOp(segs[0])) return null;
   const toks = tokenize(final);
-  if (toks.length < 2) return false;
+  if (toks.length < 2) return null;
   const base = (p) => String(p).replace(/\\/g, '/').split('/').pop().toLowerCase();
   let scriptTok = '';
   if (base(toks[0]) === 'safe-delete.py') scriptTok = toks[0];
   else if (WRAPPER_SCRIPT_TOOLS.has(base(toks[0]))) {
     for (let i = 1; i < toks.length; i++) { if (/\.py$/i.test(toks[i])) { scriptTok = toks[i]; break; } if (!toks[i].startsWith('-')) break; }
   }
-  if (!scriptTok) return false;
+  if (!scriptTok) return null;
   const cands = resolveScriptPath(scriptTok, workdir, segs.length === 2 ? cdBases(segs[0]) : []);
-  return cands.some((c) => isSafeDeleteToolPath(c, workspaceRoot));
+  if (!cands.some((c) => isSafeDeleteToolPath(c, workspaceRoot))) return null;
+  return { toks };
+}
+function isStandaloneSafeDelete(text, workdir, workspaceRoot) {
+  return !!standaloneSafeDelete(text, workdir, workspaceRoot);
+}
+const SAFE_DELETE_VALUE_FLAGS = new Set(['--note', '--allow', '--trash-dir', '--session', '--turn', '--max-files', '--max-bytes', '--retention-days', '--restore']);
+function safeDeleteDanger(tokens) {
+  const lower = tokens.map((t) => String(t).toLowerCase());
+  for (let i = 0; i < lower.length; i++) {
+    const t = lower[i];
+    if (t === '--purge' || t.startsWith('--purge=') || t === '--purge-older-than' || t.startsWith('--purge-older-than=')) {
+      return { label: 'safe-delete.py 永久删除（--purge）需人工执行', ruleId: 'P004' };
+    }
+    if (t === '--allow-outside' || t.startsWith('--allow-outside=')) {
+      return { label: 'safe-delete.py 越界参数（--allow-outside）需人工执行', ruleId: 'P005' };
+    }
+    if (t === '--to') {
+      const val = lower[i + 1] || '';
+      if (val === 'bin' || val.startsWith('bin')) return { label: 'safe-delete.py --to bin（系统回收站配额满会静默永久删除）', ruleId: 'P006' };
+      continue;
+    }
+    if (t.startsWith('--to=') && t.slice(5) === 'bin') {
+      return { label: 'safe-delete.py --to bin（系统回收站配额满会静默永久删除）', ruleId: 'P006' };
+    }
+    if (SAFE_DELETE_VALUE_FLAGS.has(t)) i++;
+  }
+  return null;
+}
+function safeDeleteUnsafeHit(text, workdir, workspaceRoot) {
+  const standalone = standaloneSafeDelete(text, workdir, workspaceRoot);
+  if (standalone) return safeDeleteDanger(standalone.toks);
+  for (const seg of splitTopLevel(text)) {
+    const toks = tokenize(seg);
+    for (let i = 0; i < toks.length; i++) {
+      if (String(toks[i]).replace(/\\/g, '/').split('/').pop().toLowerCase() !== 'safe-delete.py') continue;
+      const d = safeDeleteDanger(toks.slice(i + 1));
+      if (d) return d;
+    }
+  }
+  return null;
 }
 function unsafeGitRestore(text) {
   const re = /\bgit\s+restore\b[^\n;|&]*/gi;
@@ -478,6 +521,35 @@ function isTrustedScript(p, trusted = loadTrustedScripts(), workspaceRoot) {
   const norm = normalizeScriptPath(p);
   return trusted.has(realPathLoose(p)) || trusted.has(norm);
 }
+function decodeScriptBuffer(buf) {
+  if (buf.length >= 4 && buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0xFE && buf[3] === 0xFF) {
+    throw new Error('UTF-32BE');
+  }
+  if (buf.length >= 4 && buf[0] === 0xFF && buf[1] === 0xFE && buf[2] === 0x00 && buf[3] === 0x00) {
+    throw new Error('UTF-32LE');
+  }
+  if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) return buf.toString('utf16le', 2);
+  if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+    const n = buf.length - ((buf.length - 2) % 2);
+    const sw = Buffer.from(buf.subarray(2, n));
+    for (let i = 0; i + 1 < sw.length; i += 2) { const t = sw[i]; sw[i] = sw[i + 1]; sw[i + 1] = t; }
+    return sw.toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) return buf.toString('utf8', 3);
+  if (buf.length >= 4) {
+    const n = Math.min(buf.length, 8192);
+    let even = 0; let odd = 0;
+    for (let i = 0; i < n; i++) { if (buf[i] === 0) { if (i % 2 === 0) even++; else odd++; } }
+    if (odd > n * 0.2 && odd > even * 4) return buf.toString('utf16le');
+    if (even > n * 0.2 && even > odd * 4) {
+      const m = buf.length - (buf.length % 2);
+      const sw = Buffer.from(buf.subarray(0, m));
+      for (let i = 0; i + 1 < sw.length; i += 2) { const t = sw[i]; sw[i] = sw[i + 1]; sw[i + 1] = t; }
+      return sw.toString('utf16le');
+    }
+  }
+  return buf.toString('utf8');
+}
 function scanScriptFile(cand, trusted, workspaceRoot) {
   let found = '';
   for (const c of cand) { try { if (statSync(c).isFile()) { found = c; break; } } catch { /* try */ } }
@@ -487,7 +559,12 @@ function scanScriptFile(cand, trusted, workspaceRoot) {
   try { st = statSync(found); } catch { return { reason: '脚本 stat 失败' }; }
   if (st.size > 2 * 1024 * 1024) return { reason: '脚本太大，执行前读不全' };
   let src = '';
-  try { src = readFileSync(found, 'utf8'); } catch { return { reason: '脚本读不到' }; }
+  try {
+    const buf = readFileSync(found);
+    src = decodeScriptBuffer(buf);
+  } catch (e) {
+    return { reason: '脚本读不到或编码无法扫描（' + String(e && e.message || e) + '）' };
+  }
   const stripped = stripStringLiterals(src);
   const hit = DELETE_IN_SOURCE.find((p) => p.re.test(stripped));
   if (hit) return { reason: hit.label, ruleId: hit.ruleId };
@@ -511,7 +588,6 @@ function scanScriptRefs(text, workdir, extraDirs, ctx) {
       if (!isCmdPos) continue;
       if (base === 'safe-delete.py') continue;
       const cands = resolveScriptPath(raw, workdir, bases);
-      if (TOOL_WRAPPERS.has(base) && (cands.length === 0 || cands.some((c) => insideAllowed([c], extraDirs)))) continue;
       const v = scanScriptFile(cands, trusted, ctx.workspaceRoot);
       if (v) return { script: raw, reason: v.reason, ruleId: v.ruleId };
     }
@@ -578,9 +654,11 @@ function extractWrappers(segment) {
 function analyzeCommand(command, options) {
   const { workdir, extraDirs, workspaceRoot, depth = 0, blockInline = true, scanWrapped = true, trusted = loadTrustedScripts(), blockFlat = true, reversible = DEFAULT_REVERSIBLE } = options;
   if (depth > 2) return { deny: true, label: '包装器嵌套超过 2 层', ruleId: 'P001' };
-  if (isStandaloneSafeDelete(command, workdir, workspaceRoot)) return null;
   if (/\bsafe-delete\.py\b/i.test(command) && hasUnclosedQuote(command)) return { deny: true, label: 'safe-delete.py 命令引号不闭合', ruleId: 'P003' };
   const cmdOnly = stripDataPayloads(command);
+  const sdDanger = safeDeleteUnsafeHit(cmdOnly, workdir, workspaceRoot);
+  if (sdDanger) return { deny: true, ...sdDanger };
+  if (isStandaloneSafeDelete(command, workdir, workspaceRoot)) return null;
   // here-string 流向下游执行器：把内容当执行代码
   for (const hs of findHereStringExecs(command)) {
     const body = hs.replace(/^@['"]\r?\n/, '').replace(/\r?\n['"]@$/, '');

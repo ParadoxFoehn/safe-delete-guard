@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## 1.2.13 - 2026-12-15
+
+### 修掉「部分执行 / 自动清理绕过 / 守卫豁免过宽」
+
+- **P0-1 --purge 预检**：`--purge` 多个 id 先校验全部 id 存在、全部通过保护级别检查，
+  任一不满足即返回错误且一条都不删；不存在的 id 不再被静默忽略。
+  `--purge-older-than` 同样做保护预检。
+- **P0-2 软保护不受自动清理影响**：`_auto_purge()` 与 `_make_room()` 跳过
+  `protectedOrigin` 条目；软保护记录只能人工 `--purge ... --confirm-protected`。
+- **P1-1 守卫不再豁免危险参数**：`safe-delete.py` 的可逆通道豁免只给真正可逆的调用；
+  `--purge`/`--purge-older-than`（P004）、`--allow-outside`（P005）、`--to bin`（P006）
+  一律拒绝；混合命令不再整串豁免。
+- **P1-2 去掉按路径/文件名信任**：删除 `TOOL_WRAPPERS` 免检逻辑，`py.cmd` 等包装脚本
+  无论放在哪个目录都按内容扫描。
+- **P1-3 脚本编码**：脚本按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码后再扫描；
+  无法确认编码或解码失败时 fail-closed（S005/S000），不再只按 UTF-8 读。
+- **P1-4 glob `**`**：`--glob` 展开后丢弃被祖先目录覆盖的子项（如 `tree/**` 只登记
+  `tree`），避免先移父再移子导致 `move_failed` 与残留 journal。
+- **P2 还原/冲突/journal**：
+  - 原路还原冲突也会自动改名（`.restored-时间戳`，再撞追加 `-2`），与 `--to` 还原一致；
+  - `--restore --to <目录>` 校验目标必须在允许根内（可用 `--allow`/`--allow-outside` 临时放行）；
+  - 移动失败留下的 journal-only 条目可被 `--list`（标记「仅 journal」）看到并恢复；
+  - `insideAllowed` 的 extraDirs 统一规范化前导反斜杠后比较。
+- **测试**：新增 `test/safe-delete-regression.py`（7 项隔离回归，不碰真实索引）；
+  `guard-matrix` 58/58、`replay-guard` 11/11、`strip-payloads`/`normalize-path` 全过、
+  `py_compile` 通过。
+
 ## 1.2.12 - 2026-12-14
 
 ### 补漏与日常顺手度
