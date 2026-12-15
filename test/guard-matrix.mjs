@@ -12,6 +12,9 @@ function opts(workdir = WS, extra = []) {
     blockInline: true, scanWrapped: true, blockFlat: true,
     reversible: 'py.cmd dsh-tools\\safe-delete.py', trusted: new Set() };
 }
+function codeOpts(tool, code) {
+  return { ...opts(), toolName: tool, code };
+}
 function deny(cmd, o = opts()) { return !!analyzeCommand(cmd, o); }
 function allow(cmd, o = opts()) { return !analyzeCommand(cmd, o); }
 function t(name, fn) {
@@ -125,6 +128,21 @@ t('G6 warn shutil.move', () => {
   const r = analyzeCommand('python -c "import shutil; shutil.move(\'a\',\'b\')"', opts());
   return !!r && !!r.warn;
 });
+
+// G7 原生代码工具：不经过 shell 字符串，直接传 code 载荷
+t('G7 allow benign python code', () => allow('print("hello")', codeOpts('python', 'print("hello")')));
+t('G7 allow python print literal os.remove', () => allow('print("os.remove(\'x\')")', codeOpts('python', 'print("os.remove(\'x\')")')));
+t('G7 block python os.remove code', () => deny('import os\nos.remove("x")', codeOpts('python', 'import os\nos.remove("x")')));
+t('G7 block python os.unlink code', () => deny('import os\nos.unlink("x")', codeOpts('python', 'import os\nos.unlink("x")')));
+t('G7 block python Path.unlink code', () => deny('from pathlib import Path\nPath("x").unlink()', codeOpts('python', 'from pathlib import Path\nPath("x").unlink()')));
+t('G7 block python exec code', () => deny('exec("print(1)")', codeOpts('python', 'exec("print(1)")')));
+t('G7 block python os.system code', () => deny('import os\nos.system("del x")', codeOpts('python', 'import os\nos.system("del x")')));
+t('G7 block node require promises rm code', () => deny('const fs = require("fs");\nrequire("fs").promises.rm("x", { recursive: true });', codeOpts('node', 'const fs = require("fs");\nrequire("fs").promises.rm("x", { recursive: true });')));
+t('G7 block node fs promises rm code', () => deny('fs.promises.rm("x", { recursive: true });', codeOpts('node', 'fs.promises.rm("x", { recursive: true });')));
+t('G7 block node rmSync code', () => deny('fs.rmSync("x", { recursive: true });', codeOpts('node', 'fs.rmSync("x", { recursive: true });')));
+t('G7 block run_code os.remove code', () => deny('import os\nos.remove("x")', codeOpts('run_code', 'import os\nos.remove("x")')));
+t('G7 block cua_run_code fs promises rm code', () => deny('await fs.promises.rm("x");', codeOpts('cua_run_code', 'await fs.promises.rm("x");')));
+t('G7 block shutil.rmtree code', () => deny('import shutil\nshutil.rmtree("x")', codeOpts('python', 'import shutil\nshutil.rmtree("x")')));
 
 console.log(`RESULT pass=${pass} fail=${fail}`);
 process.exit(fail ? 1 : 0);

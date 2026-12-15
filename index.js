@@ -18,7 +18,7 @@ const SHELL_TOOLS = new Set([
   'pwsh', 'bash', 'shell', 'powershell', 'ops_bash', 'terminal_send', 'terminal',
   'run_shell', 'shell_exec', 'exec',
 ]);
-const CODE_TOOLS = new Set(['run_code', 'node', 'python']);
+const CODE_TOOLS = new Set(['run_code', 'cua_run_code', 'node', 'python']);
 
 const RECURSIVE = [
   { re: /\b(rd|rmdir)\s+\/s\b/i, label: 'rd /s（递归删目录）', ruleId: 'R001' },
@@ -91,7 +91,7 @@ const SCRIPT_FILE_EXT = /\.(py|js|mjs|cjs|ps1|cmd|bat|sh)$/i;
 // 执行位代码内的直接删除调用（字符串字面量会先剥掉）
 const DELETE_IN_SOURCE = [
   { re: /\bos\.(?:remove|unlink|rmdir|removedirs)\s*\(|\bshutil\.rmtree\b|\bPath\([^)]*\)\.(?:unlink|rmdir)\s*\(/i, label: 'Python 直接删文件/目录（os.remove/os.unlink/os.rmdir/shutil.rmtree/Path.unlink/rmdir）', ruleId: 'S001' },
-  { re: /\b(rmSync|rmdirSync|unlinkSync)\b|\bfs\.(?:unlink|rm|rmdir|promises\.(?:unlink|rm|rmdir))\s*\(|\brimraf\b/i, label: 'Node fs 直接删文件/目录（fs.unlink/rm/rmdir/promises/rimraf）', ruleId: 'S002' },
+  { re: /\b(rmSync|rmdirSync|unlinkSync)\b|\bfs\.(?:unlink|rm|rmdir|promises\.(?:unlink|rm|rmdir))\s*\(|\.promises\.(?:unlink|rm|rmdir)\s*\(|\brequire\([^)]*\)\s*\.\s*(?:unlink|rm|rmdir)\s*\(|\brimraf\b/i, label: 'Node fs 直接删文件/目录（fs.unlink/rm/rmdir/promises/require/rimraf）', ruleId: 'S002' },
 ];
 const SAFE_HINT_IN_SOURCE = /safe-delete\.py|send2trash|--dry-run|--whatif|回收站/i; // 仅保留导出兼容，不再参与整段豁免
 
@@ -321,7 +321,7 @@ function extractInlineCodes(text) {
   return codes;
 }
 function findDynamicExec(code) {
-  const dyn = /\b(?:exec|eval|compile|__import__|getattr|importlib|globals|locals|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput))\s*\(/i;
+  const dyn = /\b(?:exec|eval|compile|__import__|getattr|importlib|globals|locals|os\.(?:system|popen)|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput))\s*\(/i;
   return dyn.exec(code);
 }
 function checkExecutedCode(code, label) {
@@ -644,8 +644,12 @@ function extractWrappers(segment) {
 
 // ---- 主分析函数 -------------------------------------------------------------
 function analyzeCommand(command, options) {
-  const { workdir, extraDirs, workspaceRoot, depth = 0, blockInline = true, scanWrapped = true, trusted = loadTrustedScripts(), blockFlat = true, reversible = DEFAULT_REVERSIBLE } = options;
+  const { workdir, extraDirs, workspaceRoot, depth = 0, blockInline = true, scanWrapped = true, trusted = loadTrustedScripts(), blockFlat = true, reversible = DEFAULT_REVERSIBLE, code = '' } = options;
   if (depth > 2) return { deny: true, label: '包装器嵌套超过 2 层', ruleId: 'P001' };
+  if (typeof code === 'string' && code.trim()) {
+    const payload = checkExecutedCode(code, 'code');
+    if (payload) return { deny: true, ...payload };
+  }
   if (/\bsafe-delete\.py\b/i.test(command) && hasUnclosedQuote(command)) return { deny: true, label: 'safe-delete.py 命令引号不闭合', ruleId: 'P003' };
   const cmdOnly = stripDataPayloads(command);
   const sdDanger = safeDeleteUnsafeHit(cmdOnly, workdir, workspaceRoot);
@@ -671,7 +675,7 @@ function analyzeCommand(command, options) {
     for (const w of wrappers) {
       residual = residual.replace(w.segment, ' ');
       if (w.parseFailed || !w.inner) return { deny: true, label: w.label + '解析失败', ruleId: 'P002', extra: '包装器写清楚要执行的命令，或直接写命令。' };
-      const inner = analyzeCommand(w.inner, { ...options, depth: depth + 1 });
+      const inner = analyzeCommand(w.inner, { ...options, depth: depth + 1, code: '' });
       if (inner) return inner;
     }
   }
@@ -755,10 +759,12 @@ export function apply(ctx, config = {}) {
     const nameLooksShell = /(shell|bash|zsh|terminal|cmd|exec)/i.test(String(exec.name || ''));
     if (!SHELL_TOOLS.has(exec.name) && !CODE_TOOLS.has(exec.name) && !nameLooksShell) return undefined;
     const args = exec.arguments ?? {};
+    const isCodeTool = CODE_TOOLS.has(String(exec.name || ''));
+    const codePayload = isCodeTool && typeof args.code === 'string' ? args.code : '';
     const command = [args.command, args.code, args.script, args.cmd, args.text].filter((v) => typeof v === 'string').join('\n');
     if (!command.trim()) return undefined;
     const workdir = typeof args.workdir === 'string' ? args.workdir : '';
-    const res = analyzeCommand(command, { workdir, extraDirs, workspaceRoot, toolName: exec.name, blockFlat, reversible, blockInline: config.blockInlineDeletes !== false, scanWrapped: config.scanWrappedScripts !== false });
+    const res = analyzeCommand(command, { workdir, extraDirs, workspaceRoot, toolName: exec.name, blockFlat, reversible, blockInline: config.blockInlineDeletes !== false, scanWrapped: config.scanWrappedScripts !== false, code: codePayload });
     if (!res) return undefined;
     const baseLog = { at: new Date().toISOString(), tool: exec.name, agent: exec.agent?.id ?? '', rule: res.label, ruleId: res.ruleId || res.label, severity: res.severity || 'block', blockId: randomUUID(), command: command.slice(0, 2000) };
     logBlock(baseLog);

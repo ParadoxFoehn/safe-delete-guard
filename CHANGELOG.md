@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## 1.2.15 - 2026-12-15
+
+### 原生代码工具的 `code` 载荷不再漏扫单点删除
+
+- **问题**：DSH 的 `python` / `node` / `run_code` 工具直接把源码放在 `code` 参数时，守卫此前只跑递归/整盘规则并扫描内联 `-c/-e` 与脚本文件；`os.remove`、`os.unlink`、`Path(...).unlink()`、`exec()`、`require('fs').promises.rm(...)` 等单点删除原语直接漏过。
+- **修复**：`CODE_TOOLS` 增加 `cua_run_code`；`apply()` 把原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）的 `exec.arguments.code` 作为执行代码交给 `analyzeCommand(..., { code })`，在入口用 `checkExecutedCode()` 扫描（不依赖 shell 字符串里的 `-c/-e` 形态）。命中 S001（Python 直接删文件/目录）、S002（Node fs 直接删）、S003（动态执行原语）即拒绝并写日志；`blockFlatDeletes` 只影响 shell 单点表，不关闭 `code` 载荷扫描。
+- **Node 规则补齐**：S002 补 `require(...).promises.rm/unlink/rmdir`、`require(...).rm/unlink/rmdir` 与通用 `.promises.rm/unlink/rmdir`（覆盖 `require('fs').promises.rm` 这类剥离字符串字面量后的写法）；动态执行原语增加 `os.system` / `os.popen`。
+- **测试**：`test/guard-matrix.mjs` 新增 G7 原生代码工具组 13 条（`python` / `node` / `run_code` / `cua_run_code` 的允许/拦截用例，含 `os.remove`、`os.unlink`、`Path.unlink`、`exec`、`os.system`、`require('fs').promises.rm`、`fs.promises.rm`、`rmSync`、`shutil.rmtree`），总计 73/73；`replay-guard` 11/11、`safe-delete-regression` 9/9、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。另用 mock `ctx.tools.guard` 验证 `apply()` 确实把 `arguments.code` 接入分析。
+- **文档**：README 拦截清单与自测基线、`docs/DESIGN.md` 同步；`tools/safe-delete.py` 无改动（仍为 1.2.14）。
+
 ## 1.2.14 - 2026-12-15
 
 ### 补齐三处边界：自定义隔离区、purge IO 失败、`--to bin`
@@ -207,8 +217,9 @@
 - `codeFlatDeletes`（默认 true）：`python`/`node` 工具是否也查单点删除。
 - `blockInlineDeletes`（默认 true）：是否拦「内联代码里直接删文件」（`python -c` / `node -e`）。
 
-> 注：`codeFlatDeletes` 在 1.2.11 起已移除——代码工具只匹配递归/整盘规则并扫描内联与脚本内容，
-> 不再查单点 FLAT 删除；`blockFlatDeletes` 只影响 shell 工具。
+> 注：`codeFlatDeletes` 在 1.2.11 起已移除——代码工具当时只匹配递归/整盘规则并扫描内联与脚本内容，
+> 不再查单点 FLAT 删除；`blockFlatDeletes` 只影响 shell 工具。1.2.15 起原生代码工具的 `code` 载荷
+> 另走 S001/S002/S003 执行代码扫描（见本文件顶部）。
 
 ### 实测
 

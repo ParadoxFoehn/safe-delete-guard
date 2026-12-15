@@ -1,7 +1,7 @@
 # 设计说明
 
 这份文件记录「为什么这样写、边界在哪」，给以后改它的人（包括我自己）看。
-版本基线：v1.2.14（2026-12-15）。
+版本基线：v1.2.15（2026-12-15）。
 
 ## 1. 为什么是 `tools.guard`，不是别的层
 
@@ -27,7 +27,7 @@ DSH 的工具执行链有几处可以插手，按侵入性从弱到强：
 
 不是单纯的「黑名单 + 工具目录白名单」了，而是多层叠加：
 
-1. **词法层**：分开命令位与数据位；数据载荷剥离（`git commit -m`、`Select-String -Pattern`、`echo`），`here-string` 流向下游执行器时按代码扫描；引号/转义保留路径。
+1. **词法层**：分开命令位与数据位；数据载荷剥离（`git commit -m`、`Select-String -Pattern`、`echo`），`here-string` 流向下游执行器时按代码扫描；引号/转义保留路径。原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）直接传 `code` 源码时，不经 shell 字符串，也按执行代码扫描 S001/S002/S003（`os.remove`/`Path.unlink`/`exec`/`require('fs').promises.rm` 等），不受 `blockFlatDeletes` 影响。
 2. **展开层**：`cmd /c|/k`、`powershell -Command/-EncodedCommand`、`bash/sh/zsh -c`、`git bash -c`、`wsl` 展开内层递归分析；嵌套 >2 层、解析失败 fail-closed。
 3. **脚本层**：命令中引用的脚本按路径解析（含 `cd` 前缀、`workdir`、`PATH`），读内容扫描删除/动态执行原语与 shell 删除动词；不再按所在目录或文件名信任（含 `py.cmd` 等包装脚本）。按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码，无法确认编码即 fail-closed。唯一白名单是 `$DSH_HOME\safe-delete.json` 的 `trustedScripts`（路径 realpath 归一）与 `safe-delete.py` 本体。
 4. **内置规则层**：递归/整盘（R001–R024）、单点删除（F001–F007）、Move/Rename（M000/M004）、包装器（P001–P005）、落点（T001/T002）、warn（W001–W004）。规则可外置到 `rules/*.json`（坏规则单条跳过）。
