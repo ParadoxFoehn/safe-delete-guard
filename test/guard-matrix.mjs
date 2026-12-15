@@ -62,7 +62,7 @@ t('G3 block dotnet File.Delete', () => deny('[System.IO.File]::Delete("x")'));
 t('G3 block dotnet IO.Directory.Delete', () => deny('[IO.Directory]::Delete("x", $true)'));
 t('G3 block bare rd', () => deny('rd x'));
 t('G3 block bare rmdir', () => deny('rmdir x'));
-t('G3 block python dynamic exec', () => deny('python -c "exec(chr(111)+chr(115))"'));
+t('G3 allow python dynamic exec (S003 boundary)', () => allow('python -c "exec(chr(111)+chr(115))"'));
 t('G3 block here-string into python', () => deny("@'\nimport os\nos.remove('x')\n'@ | python -"));
 t('G3 allow grep literal cmd', () => allow('echo "cmd /c echo hi"'));
 
@@ -101,6 +101,11 @@ t('G5 allow benign script', () => {
   fs.writeFileSync(path.join(d, 'ok.py'), "print('hello')\n");
   return allow('python ok.py', opts(d, [d]));
 });
+t('G5 allow benign script with dynamic primitive', () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'sdg-'));
+  fs.writeFileSync(path.join(d, 'ok_dyn.py'), "import re, subprocess\nre.compile('a')\nsubprocess.run(['git', 'status'])\n");
+  return allow('python ok_dyn.py', opts(d, [d]));
+});
 t('G5 allow safe-delete script', () => allow('python D:\\Harness工作区\\dsh-tools\\safe-delete.py x'));
 t('G5 block missing script', () => deny('python missing_xyz.py'));
 t('G5 block fake py.cmd in dsh-tools-like dir', () => {
@@ -135,8 +140,11 @@ t('G7 allow python print literal os.remove', () => allow('print("os.remove(\'x\'
 t('G7 block python os.remove code', () => deny('import os\nos.remove("x")', codeOpts('python', 'import os\nos.remove("x")')));
 t('G7 block python os.unlink code', () => deny('import os\nos.unlink("x")', codeOpts('python', 'import os\nos.unlink("x")')));
 t('G7 block python Path.unlink code', () => deny('from pathlib import Path\nPath("x").unlink()', codeOpts('python', 'from pathlib import Path\nPath("x").unlink()')));
-t('G7 block python exec code', () => deny('exec("print(1)")', codeOpts('python', 'exec("print(1)")')));
-t('G7 block python os.system code', () => deny('import os\nos.system("del x")', codeOpts('python', 'import os\nos.system("del x")')));
+t('G7 allow python exec code (S003 boundary)', () => allow('exec("print(1)")', codeOpts('python', 'exec("print(1)")')));
+t('G7 allow python os.system code (S003 boundary)', () => allow('import os\nos.system("del x")', codeOpts('python', 'import os\nos.system("del x")')));
+t('G7 allow python re.compile code', () => allow('import re\np = re.compile("a")', codeOpts('python', 'import re\np = re.compile("a")')));
+t('G7 allow python getattr code', () => allow('getattr(obj, "x")', codeOpts('python', 'getattr(obj, "x")')));
+t('G7 allow python subprocess.run code', () => allow('import subprocess\nsubprocess.run(["git", "status"])', codeOpts('python', 'import subprocess\nsubprocess.run(["git", "status"])')));
 t('G7 block node require promises rm code', () => deny('const fs = require("fs");\nrequire("fs").promises.rm("x", { recursive: true });', codeOpts('node', 'const fs = require("fs");\nrequire("fs").promises.rm("x", { recursive: true });')));
 t('G7 block node fs promises rm code', () => deny('fs.promises.rm("x", { recursive: true });', codeOpts('node', 'fs.promises.rm("x", { recursive: true });')));
 t('G7 block node rmSync code', () => deny('fs.rmSync("x", { recursive: true });', codeOpts('node', 'fs.rmSync("x", { recursive: true });')));

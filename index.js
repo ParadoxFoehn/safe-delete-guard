@@ -320,16 +320,10 @@ function extractInlineCodes(text) {
   while ((m = re.exec(text))) codes.push({ lang: /node/i.test(m[0]) ? 'node' : 'python', code: m[2] ?? m[3] ?? m[4] ?? '' });
   return codes;
 }
-function findDynamicExec(code) {
-  const dyn = /\b(?:exec|eval|compile|__import__|getattr|importlib|globals|locals|os\.(?:system|popen)|subprocess\.(?:run|call|Popen|check_output|check_call|getoutput))\s*\(/i;
-  return dyn.exec(code);
-}
 function checkExecutedCode(code, label) {
   const stripped = stripStringLiterals(code);
   const hit = DELETE_IN_SOURCE.find((p) => p.re.test(stripped));
   if (hit) return { label: hit.label, reason: hit.label, ruleId: hit.ruleId };
-  const dyn = findDynamicExec(stripped);
-  if (dyn) return { label: '执行位动态执行原语：' + dyn[0].trim(), reason: '动态执行原语', ruleId: 'S003' };
   return null;
 }
 function findHereStringExecs(text) {
@@ -560,8 +554,6 @@ function scanScriptFile(cand, trusted, workspaceRoot) {
   const stripped = stripStringLiterals(src);
   const hit = DELETE_IN_SOURCE.find((p) => p.re.test(stripped));
   if (hit) return { reason: hit.label, ruleId: hit.ruleId };
-  const execPrim = findDynamicExec(stripped);
-  if (execPrim) return { reason: '脚本内动态执行原语：' + execPrim[0].trim(), ruleId: 'S003' };
   // 脚本里常见的 shell/cmd/PowerShell 删除动词也按内容规则拦（脚本只是文本，不会执行这些词）
   const shellRules = RECURSIVE.concat(FLAT, MOVE).filter((r) => !r.severity || r.severity !== 'warn');
   const sh = shellRules.find((r) => r.re.test(stripped));

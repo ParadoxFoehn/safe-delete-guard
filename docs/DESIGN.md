@@ -1,7 +1,7 @@
 # 设计说明
 
 这份文件记录「为什么这样写、边界在哪」，给以后改它的人（包括我自己）看。
-版本基线：v1.2.15（2026-12-15）。
+版本基线：v1.2.16（2026-12-15）。
 
 ## 1. 为什么是 `tools.guard`，不是别的层
 
@@ -27,9 +27,9 @@ DSH 的工具执行链有几处可以插手，按侵入性从弱到强：
 
 不是单纯的「黑名单 + 工具目录白名单」了，而是多层叠加：
 
-1. **词法层**：分开命令位与数据位；数据载荷剥离（`git commit -m`、`Select-String -Pattern`、`echo`），`here-string` 流向下游执行器时按代码扫描；引号/转义保留路径。原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）直接传 `code` 源码时，不经 shell 字符串，也按执行代码扫描 S001/S002/S003（`os.remove`/`Path.unlink`/`exec`/`require('fs').promises.rm` 等），不受 `blockFlatDeletes` 影响。
+1. **词法层**：分开命令位与数据位；数据载荷剥离（`git commit -m`、`Select-String -Pattern`、`echo`），`here-string` 流向下游执行器时按代码扫描；引号/转义保留路径。原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）直接传 `code` 源码时，不经 shell 字符串，也按执行代码扫描 S001/S002 直接删除原语（`os.remove`/`Path.unlink`/`require('fs').promises.rm` 等），不拦 `exec`/`eval`/`re.compile`/`getattr`/`subprocess` 等动态执行原语（防顺手不防刻意），不受 `blockFlatDeletes` 影响。
 2. **展开层**：`cmd /c|/k`、`powershell -Command/-EncodedCommand`、`bash/sh/zsh -c`、`git bash -c`、`wsl` 展开内层递归分析；嵌套 >2 层、解析失败 fail-closed。
-3. **脚本层**：命令中引用的脚本按路径解析（含 `cd` 前缀、`workdir`、`PATH`），读内容扫描删除/动态执行原语与 shell 删除动词；不再按所在目录或文件名信任（含 `py.cmd` 等包装脚本）。按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码，无法确认编码即 fail-closed。唯一白名单是 `$DSH_HOME\safe-delete.json` 的 `trustedScripts`（路径 realpath 归一）与 `safe-delete.py` 本体。
+3. **脚本层**：命令中引用的脚本按路径解析（含 `cd` 前缀、`workdir`、`PATH`），读内容扫描直接删除原语与 shell 删除动词；动态执行原语不参与内容拦截；不再按所在目录或文件名信任（含 `py.cmd` 等包装脚本）。按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码，无法确认编码即 fail-closed。唯一白名单是 `$DSH_HOME\safe-delete.json` 的 `trustedScripts`（路径 realpath 归一）与 `safe-delete.py` 本体。
 4. **内置规则层**：递归/整盘（R001–R024）、单点删除（F001–F007）、Move/Rename（M000/M004）、包装器（P001–P005）、落点（T001/T002）、warn（W001–W004）。规则可外置到 `rules/*.json`（坏规则单条跳过）。
 5. **可逆通道**：只有单条独立、参数可逆的 `safe-delete.py` 调用豁免（允许前置一个 `cd`/`Set-Location`/`pushd`，引号完整、无 `&&`/`||`/管道等）；危险参数 `--purge`/`--purge-older-than`/`--allow-outside` 直接拒绝（P004–P005）；`--to bin` 显式调用放行，清空系统回收站由 R007 拦截；混合命令按普通规则分析残余部分。
 6. **文件层**：`tools/safe-delete.py` 的同盘隔离区、保护清单、白名单、墓碑与 journal，以及 Web 面板。`--purge` 多 id 先全量预检再删，执行中 IO 失败返回 `ok:false` 与 `deleted/failed/remaining`；软保护（`protectedOrigin`）条目跳过自动清理与磁盘腾空间；journal-only 条目可被列举和恢复（含 `--trash-dir` 自定义隔离区）；`--restore --to` 也受允许根约束。若删除绕过守卫直接执行，`safe-delete.py` 仍负责「可恢复」。
@@ -43,7 +43,7 @@ v1.2.11 改为**展开内层再判**，只拦真正含破坏性删除的内层�
 
 1.2.7 的事故根因是 `py.cmd` 包住的脚本从未被检查；1.2.9 只按落点信任，仍有「工具目录里的脚本被改坏/误放」的风险。v1.2.11 起：
 
-- 执行前读脚本（上限 2MB），剥字符串字面量后扫删除/动态执行原语，再扫 shell/cmd/PowerShell 删除动词；
+- 执行前读脚本（上限 2MB），剥字符串字面量后扫直接删除原语，再扫 shell/cmd/PowerShell 删除动词；
 - 脚本编码按 BOM/UTF-16LE/BE/UTF-32 解码，无 BOM 时做 NUL 启发式；无法确认编码按 fail-closed 拒绝，避免 UTF-16 盲区；
 - 代价是同步读文件（只对命令里出现的脚本，读缓存友好）与仍无法看穿动态拼接、下载执行、压缩载荷；**边界写进了 README 与改动说明**，不装作全知；
 - `trustedScripts` 是显式逃生口：只对确认安全、反复使用且不便改写的脚本启用；不要把整个目录随意列进去。

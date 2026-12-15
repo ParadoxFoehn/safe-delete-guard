@@ -1,4 +1,4 @@
-# 安全删除与文件回收站（safe-delete-guard）· v1.2.15
+# 安全删除与文件回收站（safe-delete-guard）· v1.2.16
 
 给 DeepSeek Harness（DSH）用的 Host 插件：**在执行前拦截永久删除命令，把删除引到可逆的安全删除工具**；同时提供按「会话 / 第 N 轮」分组的回收站面板、保留期与磁盘保护。
 
@@ -68,11 +68,11 @@ py.cmd dsh-tools\safe-delete.py "<路径>"
 
 ### 6. 有测试才算修好
 
-规则与路径改动一律配可复跑的用例，先写「不该拦」的用例，再写「该拦」。当前基线：`guard-matrix` 73/73、`replay-guard` 11/11、`safe-delete-regression` 9/9、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。
+规则与路径改动一律配可复跑的用例，先写「不该拦」的用例，再写「该拦」。当前基线：`guard-matrix` 77/77、`replay-guard` 11/11、`safe-delete-regression` 9/9、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。
 
 ### 7. 脚本内容扫描要有边界
 
-不再凭脚本所在目录/文件名信任：执行前读内容，扫删除/覆盖/动态执行原语（`os.remove`、`shutil.rmtree`、`fs.rmSync`、`fs.rm`、`rmSync`、`rimraf`、`exec` 等），并扫描脚本里的 shell/cmd/PowerShell 删除动词；只放行 `safe-delete.json` 的 `trustedScripts` 白名单与安全的 `safe-delete.py` 本体。脚本按 BOM/UTF-16LE/BE/UTF-32 解码后再扫描，无法确认编码或解码失败也拒绝；脚本太大（>2MB）或读不到，拒绝。
+不再凭脚本所在目录/文件名信任：执行前读内容，扫直接删除原语（`os.remove`、`shutil.rmtree`、`fs.rmSync`、`fs.rm`、`rmSync`、`rimraf` 等），并扫描脚本里的 shell/cmd/PowerShell 删除动词；只放行 `safe-delete.json` 的 `trustedScripts` 白名单与安全的 `safe-delete.py` 本体。动态执行原语（`exec`、`eval`、`re.compile`、`getattr`、`subprocess` 等）不再参与代码内容拦截，属于“防顺手不防刻意”的声明边界。脚本按 BOM/UTF-16LE/BE/UTF-32 解码后再扫描，无法确认编码或解码失败也拒绝；脚本太大（>2MB）或读不到，拒绝。
 
 ## 这是什么
 
@@ -100,7 +100,7 @@ py.cmd dsh-tools\safe-delete.py "<路径>"
 | 做 | 在 `tools.guard`（同步、执行前）检查 shell / 代码执行工具的命令字符串与脚本内容，命中破坏性删除就拒绝 |
 | 做 | 拒绝消息里给出一步式可逆删除替代命令 |
 | 做 | 包装器展开：`cmd /c|/k`、`powershell -Command/-EncodedCommand`、`bash/sh -c`、`git bash -c`、`wsl` 递归分析；嵌套 >2 层失败即拒 |
-| 做 | 命令位/数据位区分：数据载荷剥离；here-string 流向执行器时按代码扫描；`-c/-e` 内联代码扫描；原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）直接传 `code` 源码时，按执行代码扫描删除/动态原语（S001/S002/S003） |
+| 做 | 命令位/数据位区分：数据载荷剥离；here-string 流向执行器时按代码扫描；`-c/-e` 内联代码扫描；原生代码工具（`python`/`node`/`run_code`/`cua_run_code`）直接传 `code` 源码时，按执行代码扫描直接删除原语（S001/S002） |
 | 做 | 脚本内容扫描（`.py/.js/.mjs/.cjs/.ps1/.cmd/.bat/.sh`），支持 `trustedScripts` 白名单 |
 | 做 | 安全 Move/Rename 放行：同允许根、目标不存在、静态路径、无 Force/Recurse/通配/变量、不触碰保护路径、无重解析 |
 | 做 | 删除进同盘隔离区，`--restore` 还原，`--glob` 批量，`--best-effort` 部分继续，多盘分卷处理，`--unlink-link` 仅删链接 |
@@ -211,7 +211,7 @@ plugin_manager remove_bundle @local/safe-delete-guard
 | F005 | Python `os.remove` / `os.unlink` |
 | F006 | `git clean -f` |
 
-> 代码工具（`python` / `node` / `run_code` / `cua_run_code`）不走这张 shell 单点表：它们另把 `arguments.code` 当作执行代码，走 S001/S002/S003 扫描（覆盖 `os.remove`、`os.unlink`、`Path(...).unlink()`、`exec()`、`require('fs').promises.rm(...)` 等）；`blockFlatDeletes` 对它们无效，`blockInlineDeletes` 控制的是 shell 字符串里的 `-c/-e` 内联代码扫描。
+> 代码工具（`python` / `node` / `run_code` / `cua_run_code`）不走这张 shell 单点表：它们另把 `arguments.code` 当作执行代码，走 S001/S002 直接删除原语扫描（覆盖 `os.remove`、`os.unlink`、`Path(...).unlink()`、`require('fs').promises.rm(...)` 等；`exec`、`re.compile`、`getattr`、`subprocess` 等动态执行原语不拦）；`blockFlatDeletes` 对它们无效，`blockInlineDeletes` 控制的是 shell 字符串里的 `-c/-e` 内联代码扫描。
 
 **移动 / 改名**
 
@@ -222,14 +222,13 @@ plugin_manager remove_bundle @local/safe-delete-guard
 
 **命令包装**：`cmd /c|/k`、`powershell -Command/-EncodedCommand`、`bash/sh/zsh -c`、`git bash -c`、`wsl` 展开内层再判；解析失败或嵌套 >2 层拒绝。`cmd /c dir` 等只读无害放行。
 
-**脚本**：运行 `.cmd/.bat/.ps1/.py/.js` 等脚本时扫描内容（删除原语、动态执行原语、shell/cmd/PowerShell 删除动词）；不再按目录/文件名放行。脚本按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码，无法确认编码即 fail-closed。
+**脚本**：运行 `.cmd/.bat/.ps1/.py/.js` 等脚本时扫描内容（直接删除原语、shell/cmd/PowerShell 删除动词）；不再按目录/文件名放行。脚本按 BOM / UTF-16LE / UTF-16BE / UTF-32 / NUL 启发式解码，无法确认编码即 fail-closed。
 
 | ruleId | 形态 | 说明 |
 | --- | --- | --- |
 | S000 | 脚本不存在/读不到/超出大小/无法确认内容 | 兜底拒绝 |
 | S001 | Python 代码中的 `os.remove/unlink/rmdir/removedirs`、`shutil.rmtree`、`Path.unlink/rmdir` | 执行位 / 脚本 / 原生 `code` 载荷扫描 |
 | S002 | Node 代码中的 `fs.unlink/rm/rmdir`、`fs.promises.*`、`require(...).promises.rm/unlink/rmdir`、`rimraf` | 执行位 / 脚本 / 原生 `code` 载荷扫描 |
-| S003 | 动态执行原语（`eval`、`exec`、`subprocess`、`os.system`、`os.popen` 等） | 执行位 / 脚本 / 原生 `code` 载荷扫描 |
 | P001 | 包装器嵌套超过 2 层 | 拒绝 |
 | P002 | 包装器解析失败（`cmd` 缺 `/c|/k`、`powershell -EncodedCommand` 解码失败等） | 拒绝 |
 | P003 | `safe-delete.py` 命令引号不闭合 | 拒绝 |
@@ -320,7 +319,7 @@ python -m py_compile tools/safe-delete.py
 python test/safe-delete-regression.py
 ```
 
-当前基线：`guard-matrix` 73/73、`replay-guard` 11/11、`python test/safe-delete-regression.py` 9/9、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。
+当前基线：`guard-matrix` 77/77、`replay-guard` 11/11、`python test/safe-delete-regression.py` 9/9、`strip-payloads`/`normalize-path` 全过、`py_compile` 通过。
 
 测试题与作答（历史 v1.2.11 版本；其中残露的 `.NET Delete` 正则边界、`git restore` 无 `--`、裸 `rd/rmdir` 三项已在 v1.2.12 修复；软保护自动清理、`--purge` 逐条校验等已在 v1.2.13 修复）：
 
@@ -355,7 +354,7 @@ py.cmd dsh-tools\safe-delete.py "D:\tmp\demo" --dry-run
 
 A DSH (DeepSeek Harness) Host plugin that denies destructive delete commands *before* they run and points the model at a reversible delete tool. It hooks `ctx.tools.guard` (synchronous, global) and inspects shell/code tool command strings: recursive/full-disk deletes, flat deletes (incl. bare `rd`/`rmdir` and `.NET ::Delete`), destructive `git restore` defaults, wrappers (`cmd /c|/k`, `powershell -Command/-EncodedCommand`, `bash -c`, `wsl`, ...) expanded before matching, inline `-c/-e` code and script contents scanned (UTF-16/UTF-8/BOM decoded; unknown encodings fail closed), and safe static `Move-Item`/`Rename-Item` allowed only when provably safe. Only standalone reversible `safe-delete.py` calls pass through (plus benign data-position text); dangerous flags (`--purge`, `--purge-older-than`, `--allow-outside`) are denied, explicit `--to bin` is allowed while `Clear-RecycleBin` is blocked, and `-WhatIf` is not an exemption. A mismatched/malformed wrapper or unreadable script is denied fail-closed.
 
-It matches lexically and reads referenced scripts: it catches slips, not deliberate obfuscation. Native code tools (`python`, `node`, `run_code`, `cua_run_code`) also have their `code` payload scanned as executed source (S001/S002/S003; including `os.remove`, `Path.unlink`, `exec`, and `require('fs').promises.rm`). Pair it with a real sandbox (DSH's `workspace-write`) and backups. The companion `tools/safe-delete.py` sends deleted files to a same-volume quarantine (no third-party dependencies), with grouped restore, globs, soft protection, tombstones, and a Web UI panel.
+It matches lexically and reads referenced scripts: it catches slips, not deliberate obfuscation. Native code tools (`python`, `node`, `run_code`, `cua_run_code`) also have their `code` payload scanned for direct deletion primitives (S001/S002, including `os.remove`, `Path.unlink`, and `require('fs').promises.rm`; dynamic execution such as `exec`, `re.compile`, `getattr`, and `subprocess` is deliberately not matched). Pair it with a real sandbox (DSH's `workspace-write`) and backups. The companion `tools/safe-delete.py` sends deleted files to a same-volume quarantine (no third-party dependencies), with grouped restore, globs, soft protection, tombstones, and a Web UI panel.
 
 ## License
 

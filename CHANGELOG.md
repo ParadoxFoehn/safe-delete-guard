@@ -1,5 +1,14 @@
 # CHANGELOG
 
+## 1.2.16 - 2026-12-15
+
+### 收窄执行代码扫描：只拦直接删除原语，不再误伤动态执行
+
+- **问题**：1.2.15 把 S003 动态执行原语接入了 `code` 载荷扫描，且 `checkExecutedCode()`/`scanScriptFile()` 只要遇到 `re.compile`、`getattr`、`subprocess.run`、`exec` 等动态执行形状就拒绝，正常的数据处理/测试代码也会被误伤。
+- **修复**：删除 `findDynamicExec` 与 S003 拦截；`checkExecutedCode()` 和脚本内容扫描只保留 S001/S002 等直接删除原语匹配（`os.remove`、`os.unlink`、`Path.unlink`、`shutil.rmtree`、`rmSync`、`fs.promises.rm`、`require(...).promises.rm` 等）。`exec("os.remove(...)")` 这类动态拼接删除属“防顺手不防刻意”的声明边界，不再拦截。
+- **测试**：`guard-matrix` 增加动态执行放行用例（`exec`、`os.system`、`re.compile`、`getattr`、`subprocess.run` 与脚本内动态原语），共 77 条全部通过；`replay-guard` 11/11、`safe-delete-regression` 9/9。
+- **文档**：README、`docs/DESIGN.md` 移除 S003 与动态执行拦截表述；`tools/safe-delete.py` 无改动（仍为 1.2.14）。
+
 ## 1.2.15 - 2026-12-15
 
 ### 原生代码工具的 `code` 载荷不再漏扫单点删除
